@@ -8,6 +8,10 @@ An unofficial patch set for [Shoestring-dev/StrixFold](https://github.com/Shoest
 
 **[Already installed? Connect an app, resume setup, test vision and tools, or troubleshoot](OPERATIONS.md)**
 
+## Which profile should I use?
+
+**`combined` is running on the original two-box system.** It replaced 1017 after the [deployment checks](PERFORMANCE.md#deployment-checks). To reproduce its four optimization settings, select `--profile combined` in [step 5](REPRODUCE.md#5-configure-and-run-a-private-trial). The generator still defaults to `conservative` for users who prefer the original 2.5-bit arithmetic. Both profiles start on loopback only.
+
 ## What changed
 
 - The rank planner and loader recognize 13 FP16 projections, widen BF16 Engram values and map the two renamed DSpark Markov weights.
@@ -16,7 +20,7 @@ An unofficial patch set for [Shoestring-dev/StrixFold](https://github.com/Shoest
 - Parallel FP16 row processing, striped Engram projections and peer input exchange are available together as `--profile conservative`. Rebuild the full kit and both workers from a clean pinned checkout when upgrading.
 - Optional `LOCAL_SF_TAIL=256` for finer prompt-cache checkpoints on the server rank.
 
-## First trial
+## Historical comparison: first trial before optimization
 
 Greedy decoding, thinking off, adaptive DSpark on, native vision, 8 slots, 1,048,576 **shared** pool positions, 4 GiB prompt cache, GPU prefetch, 1 MiB stripes. The configured context is not a tested million-token retrieval result.
 

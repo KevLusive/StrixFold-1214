@@ -25,12 +25,20 @@ Use `make_config.py --profile NAME` as described in [REPRODUCE.md](REPRODUCE.md)
 |---|---:|---:|---:|---:|
 | `baseline` | 0 | 0 | 0 | 0 |
 | `conservative` (generator default) | 0 | 1 | 1 | 1 |
-| `combined` (performance trial) | 1 | 1 | 1 | 1 |
+| `combined` (deployed on the original pair) | 1 | 1 | 1 | 1 |
 
 - `TF_DS_EXL3_PF_K5`: native 2.5-bit prefill for eligible experts. Leave off for the original grouped arithmetic.
 - `TF_DS_ROW_SPLIT`: distribute independent eight-row FP16 passes across workgroups.
 - `TF_DS_ENG_STRIPE`: schedule neighboring workgroups over the same weight tile for the large Engram projections.
 - `TF_DS_FP16_PEER`: keep 75 MiB of peer weights for each of two layers per machine, plus a 6 MiB staging buffer. During split prefill exchange the smaller inputs instead of large FP32 intermediate results. Check both worker logs for `FP16 peer layer 1:` and `FP16 peer layer 14:`.
+
+## Deployment checks
+
+After the comparison, the original pair switched from 1017 to 1214 with all four switches enabled on both workers. The deployment kept native vision, adaptive DSpark, eight slots, a shared 1,048,576-position pool and a 4 GiB prompt cache. Both machines loaded the same configuration. The previous weights were retained for rollback.
+
+The live endpoint passed streaming, structured tool calling and all six image tests. A 32,529-token uncached retrieval returned the correct answer in **19.307 s**. Changing the question produced a 32,534-token request that reused **32,256 tokens** and finished in **0.706 s**. These are individual **end-to-end** checks, not the median times to first text in the table above. Neither check exercises the full context limit.
+
+For a local acceptance test, run the [smoke tests](OPERATIONS.md) and compare the deployment paths and manifest hashes on both workers. Do not infer the checkpoint from the `dsv41` alias alone. This deployment does not establish stability on other hardware or numerical equivalence to the baseline.
 
 ## Reproduce the cold and cached probes
 
