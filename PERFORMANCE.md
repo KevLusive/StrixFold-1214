@@ -62,6 +62,8 @@ We kept K6 with calibrated timings. A small-window expert and linear kernel prot
 | 4 clients | 86.63 | 86.72 |
 | 8 clients | 124.68 | 125.59 |
 
+The first K6 pass also measured three uncached 32,534-token prompts: **1,722.3 / 1,677.7 / 1,485.3 tokens/s** in order. The median was **1,677.7 tokens/s** (19.3925 s to first text). The changed question reused 32,256 tokens and reached first text in 0.6521 s. These are the README figures, from a separate run from the four-configuration prefill comparison above.
+
 All 32 paired single-chat replies and 42 paired prompt-logit hashes matched. All 56 concurrent requests passed. Both builds passed streaming, tool calling, six vision checks and a 32K retrieval test. Separate profiling runs failed to complete, so the cause of the slowdown remains open. Neither the prototype nor the experimental history-based scheduler ships in this patch.
 
 ## Deployment checks

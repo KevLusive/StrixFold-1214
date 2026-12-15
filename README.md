@@ -2,6 +2,19 @@
 
 An unofficial patch set for [Shoestring-dev/StrixFold](https://github.com/Shoestring-dev/StrixFold/tree/89dd6b715f69d6d56035bcca03f87a040d91db54). The two PCs run one model together over **two direct USB4 cables**.
 
+## K6 performance — prefill and decode
+
+| Workload | Measured speed |
+|---|---:|
+| **Prefill** · 32,534 uncached input tokens | **1,677.7 tokens/s** |
+| **Decode** · single chat, code | **82.52 tokens/s** |
+| **Decode** · single chat, prose | **42.07 tokens/s** |
+| 8 simultaneous chats · total across all clients | **124.68 tokens/s** |
+
+These results use **K6 with `--profile calibrated`**, not the `conservative` default. Median time to first text was **19.39 s** across three cold prompts. A changed question that reused 32,256 tokens took **0.65 s** to first text. Single-chat decode rates are medians; the eight-chat figure includes prompt processing and is not a per-user speed.
+
+[Benchmark method and results](PERFORMANCE.md#follow-up-decode-comparison) · [Reproduce this setup](REPRODUCE.md#5-configure-and-run-a-private-trial)
+
 ## Tested hardware
 
 - **2 × Minisforum MS-S1 Max** mini PCs running Linux
@@ -13,7 +26,7 @@ An unofficial patch set for [Shoestring-dev/StrixFold](https://github.com/Shoest
 
 The patch now reads two words instead of three per tile in the 3-bit GU64 prefill path. The [K6 measurements](PERFORMANCE.md#k6-and-calibrated-dspark) separate this change from the optional DSpark timing preset. The latest decode experiments did not improve single-chat speed and are not included.
 
-**[Combined GPU results and profile selection](PERFORMANCE.md)** — median effective 32K prefill rose from 1,458 to 1,616.5 tokens/s on the same 1214 build. All 17 paired reply hashes matched, but the optimized 2.5-bit path changed internal prediction scores. Eight-way aggregate throughput was 1.1% lower. This is an experimental source patch, not a turnkey installer. No weights, machine configs or binaries are included.
+**[Earlier comparison, before K6](PERFORMANCE.md)** — median effective 32K prefill rose from 1,458 to 1,616.5 tokens/s on the same 1214 build. All 17 paired reply hashes matched, but the optimized 2.5-bit path changed internal prediction scores. Eight-way aggregate throughput was 1.1% lower. This is an experimental source patch, not a turnkey installer. No weights, machine configs or binaries are included.
 
 **[Start here: step-by-step two-machine reproduction guide](REPRODUCE.md)** — prerequisites, pinned downloads, build, full cache verification, vision setup, [config generator](make_config.py), launch, smoke test and rollback. Follow the guide **instead of** the manual developer examples below; you only need to build the caches once.
 
