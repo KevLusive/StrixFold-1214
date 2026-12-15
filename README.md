@@ -6,6 +6,8 @@ An unofficial patch set for [Shoestring-dev/StrixFold](https://github.com/Shoest
 
 **[Start here: step-by-step two-machine reproduction guide](REPRODUCE.md)** — prerequisites, pinned downloads, build, full cache verification, vision setup, [config generator](make_config.py), launch, smoke test and rollback. Follow the guide **instead of** the manual developer examples below; you only need to build the caches once.
 
+**[Already installed? Connect an app, resume setup, test vision and tools, or troubleshoot](OPERATIONS.md)**
+
 ## What changed
 
 - The rank planner and loader recognize 13 FP16 projections, widen BF16 Engram values and map the two renamed DSpark Markov weights.

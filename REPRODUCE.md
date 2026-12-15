@@ -137,6 +137,8 @@ JSON
 
 Look for `Paris`, a healthy server, `drafts: on` and a HIP vision tower in node0's `~/tfp/run/1214-trial/latest/rank0.log`. If memory checks fail, close other applications; do not lower the safety reserve. The API listens only on **node0 loopback**. To use it from node1, open another terminal and run `ssh -N -L 127.0.0.1:18089:127.0.0.1:18089 node0`. Point your client at `http://127.0.0.1:18089/v1`. Do not forward the unauthenticated service to the public internet.
 
+For a client setup walkthrough, a runnable image and tool-call test, a cache check, benchmarking and help with common errors, continue to [Using and troubleshooting the two-box server](OPERATIONS.md).
+
 ## 6. Stop and roll back
 
 From the original node1 shell: `"$A/first_light.sh" down`. In a new shell, set `TF_SERVE_CONF` to `$HOME/models/sf1214/trial.conf`, export it and use the same deployment's `first_light.sh`. Confirm both ranks stopped before starting the previous service and its watchdog. Test a real completion after restoring it. This recipe does not install boot services or overwrite an existing model.
