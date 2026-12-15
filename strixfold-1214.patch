@@ -1,0 +1,1009 @@
+diff --git a/tools/dsv41-hip/inventory_checkpoint.py b/tools/dsv41-hip/inventory_checkpoint.py
+index ffb2da9..3a252cd 100644
+--- a/tools/dsv41-hip/inventory_checkpoint.py
++++ b/tools/dsv41-hip/inventory_checkpoint.py
+@@ -177,13 +177,17 @@ def rank_plan(raw: dict, tensors: dict, rank: int, world: int = 2, dspark=True)
+ 
+     def plain(name, dtype=None):
+         nonlocal offset
+-        t = tensors.get(name)
++        # 1214 layout study only; no effect on checkpoint authentication.
++        alias = {'mtp.2.markov_head.embed.weight': 'mtp.2.markov_head.markov_w1.weight',
++                 'mtp.2.markov_head.head.weight': 'mtp.2.markov_head.markov_w2.weight'}
++        t = tensors.get(name, tensors.get(alias.get(name)))
+         if t is None:
+             raise InputError(f"rank {rank} needs missing tensor {name}")
+         out_dtype = dtype or t["dtype"]
+         if out_dtype not in RANK_DTYPES:
+             raise InputError(f"unsupported rank dtype {out_dtype}: {name}")
+-        if out_dtype != t["dtype"] and (t["dtype"], out_dtype) != ("F16", "F32"):
++        widen = name.endswith((".engram.k_weight", ".engram.q_weight")) and t["dtype"] == "BF16" and out_dtype == "F32"
++        if not widen and out_dtype != t["dtype"] and (t["dtype"], out_dtype) != ("F16", "F32"):
+             raise InputError(f"pinned loader does not support {t['dtype']} -> {out_dtype}: {name}")
+         key = name + "|" + ("torch." + RANK_DTYPES[dtype] if dtype else "None")
+         size = math.prod(t["shape"]) * DTYPE_BYTES[out_dtype]
+@@ -193,6 +197,18 @@ def rank_plan(raw: dict, tensors: dict, rank: int, world: int = 2, dspark=True)
+     def exl3(prefix, cols=None, rows=None, k=None, n=None):
+         nonlocal offset
+         source = tensors.get(prefix + ".trellis")
++        if source is None and prefix.endswith((".engram.wkv", ".attn.compressor.wkv", ".attn.compressor.wgate", ".attn.indexer.wk")):
++            t = tensors.get(prefix + ".weight")
++            if not t or t["dtype"] != "F16" or len(t["shape"]) != 2 or cols is not None:
++                raise InputError(f"bad dense projection {prefix}")
++            height, width = t["shape"]
++            lo, hi = rows or (0, width)
++            if not 0 <= lo < hi <= width or (k and k != hi-lo) or (n and n != height):
++                raise InputError(f"dense slice mismatch {prefix}")
++            size = height * (hi-lo) * 2
++            entries.append([f"{prefix}|None|{rows}|dense", "float16", [height, hi-lo], offset, size])
++            offset += size
++            return
+         if source is None:
+             raise InputError(f"rank {rank} needs missing trellis {prefix}")
+         shape = source["shape"]
+diff --git a/zig/kernels/hip/dsv41/dense.hip b/zig/kernels/hip/dsv41/dense.hip
+index 081250b..043093d 100644
+--- a/zig/kernels/hip/dsv41/dense.hip
++++ b/zig/kernels/hip/dsv41/dense.hip
+@@ -2,11 +2,11 @@
+  * launches them, hip_load.zig binds them). Some fine-tuned packs store attn.wo_b and ffn.shared_experts.w2
+  * of layers 10-36 as BF16 weights [N, K] instead of EXL3 parts; each rank holds the K rows of its split (plan.zig).
+  *
+- * tf_ds_dense_gemv: a decode / verify window's rows through one such weight (prompt chunks take hipBLAS GemmEx).
++ * tf_ds_dense_gemv: decode / verify rows, and prompt rows for FP16 compressor, index key and Engram weights.
+  * Row invariance (k-dec's contract for the decode paths: a row's outputs are the bits it gets when it runs alone):
+  * every row's sum is the same arithmetic whatever the window's rows, its place in the window or the other rows'
+  * values. Lane l of the wave that owns output column n keeps one fp32 partial per row: over the K tiles in order,
+- * the tile's elements l * E .. l * E + E - 1 in order, each w * x (both bf16, exact in fp32) folded in with one fma
++ * the tile's elements l * E .. l * E + E - 1 in order, each w * x (bf16 x, bf16 or fp16 w) folded in with one fma
+  * (the kit's -ffp-contract=off leaves fmaf the only fused op); the tile width (256, or 128 when K is no multiple of
+  * 256, E = width / 32) depends on K alone. The 32 partials are then summed by xor shuffles 16, 8, 4, 2, 1, and lane 0
+  * stores y = sum, or y = y + sum (one fp32 add: the shared expert added after the routed experts' slots, as the
+@@ -32,21 +32,25 @@
+ #define TF_DS_DENSE_WCOLS 4 // output columns a wave
+ #define TF_DS_DENSE_PASS 8 // rows a pass
+ 
+-template <int E>
++template <int E, bool FP16 = false>
+ static __device__ inline void tf_ds_dense_load(const uint16_t* p, float (&out)[8]) {
++    uint32_t w[E / 2];
+     if constexpr (E == 8) {
+         const uint4 v = *reinterpret_cast<const uint4*>(p);
+-        const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+-#pragma unroll
+-        for (int j = 0; j < 4; ++j) {
+-            out[2 * j] = __uint_as_float(w[j] << 16);
+-            out[2 * j + 1] = __uint_as_float(w[j] & 0xffff0000u);
+-        }
++        w[0] = v.x; w[1] = v.y; w[2] = v.z; w[3] = v.w;
+     } else {
+         const uint2 v = *reinterpret_cast<const uint2*>(p);
+-        const uint32_t w[2] = {v.x, v.y};
++        w[0] = v.x; w[1] = v.y;
++    }
+ #pragma unroll
+-        for (int j = 0; j < 2; ++j) {
++    for (int j = 0; j < E / 2; ++j) {
++        if constexpr (FP16) {
++            // Copy both flat halves together, avoiding the gfx1151 lane extraction bug.
++            _Float16 pair[2];
++            __builtin_memcpy(pair, &w[j], sizeof(pair));
++            out[2 * j] = float(pair[0]);
++            out[2 * j + 1] = float(pair[1]);
++        } else {
+             out[2 * j] = __uint_as_float(w[j] << 16);
+             out[2 * j + 1] = __uint_as_float(w[j] & 0xffff0000u);
+         }
+@@ -56,9 +60,9 @@ static __device__ inline void tf_ds_dense_load(const uint16_t* p, float (&out)[8
+ // A wave's 4 columns over a pass of up to 8 rows: every K tile's weights for the 4 columns are loaded first (16 or 8
+ // bytes a lane each: the next tile's while this one's are used), then each row's x (from L1 / L2: the window's rows
+ // are read by every wave) folded into its 4 partials. No LDS and no block barrier: the waves run apart.
+-template <int E>
++template <int E, bool FP16 = false>
+ static __device__ void tf_ds_dense_gemv_body(const uint16_t* w, const uint16_t* x, float* y, int32_t k, int32_t n,
+-                                             int32_t rows, int64_t ldx, int64_t ldy, int32_t accumulate) {
++                                             int32_t rows, int64_t ldx, int64_t ldy, int32_t flags) {
+     constexpr int tile = 32 * E;
+     const int lane = threadIdx.x & 31;
+     const int wave = threadIdx.x >> 5;
+@@ -76,12 +80,12 @@ static __device__ void tf_ds_dense_gemv_body(const uint16_t* w, const uint16_t*
+             for (int r = 0; r < TF_DS_DENSE_PASS; ++r) acc[c][r] = 0.0f;
+         float wv[TF_DS_DENSE_WCOLS][8];
+ #pragma unroll
+-        for (int c = 0; c < TF_DS_DENSE_WCOLS; ++c) tf_ds_dense_load<E>(wc[c], wv[c]);
++        for (int c = 0; c < TF_DS_DENSE_WCOLS; ++c) tf_ds_dense_load<E, FP16>(wc[c], wv[c]);
+         for (int t = 0; t < k; t += tile) {
+             float wn[TF_DS_DENSE_WCOLS][8];
+             if (t + tile < k) {
+ #pragma unroll
+-                for (int c = 0; c < TF_DS_DENSE_WCOLS; ++c) tf_ds_dense_load<E>(wc[c] + t + tile, wn[c]);
++                for (int c = 0; c < TF_DS_DENSE_WCOLS; ++c) tf_ds_dense_load<E, FP16>(wc[c] + t + tile, wn[c]);
+             }
+ #pragma unroll
+             for (int r = 0; r < TF_DS_DENSE_PASS; ++r) {
+@@ -100,7 +104,7 @@ static __device__ void tf_ds_dense_gemv_body(const uint16_t* w, const uint16_t*
+ #pragma unroll
+                 for (int c = 0; c < TF_DS_DENSE_WCOLS; ++c)
+ #pragma unroll
+-                    for (int j = 0; j < 8; ++j) wv[c][j] = wn[c][j];
++                    for (int j = 0; j < E; ++j) wv[c][j] = wn[c][j];
+             }
+         }
+ #pragma unroll
+@@ -116,23 +120,30 @@ static __device__ void tf_ds_dense_gemv_body(const uint16_t* w, const uint16_t*
+                 v += __shfl_xor(v, 2);
+                 v += __shfl_xor(v, 1);
+                 if (lane == 0 && col < n) {
+-                    float* out = y + int64_t(r0 + r) * ldy + col;
+-                    *out = accumulate ? *out + v : v;
++                    const int64_t i = int64_t(r0 + r) * ldy + col;
++                    if (flags & 4) reinterpret_cast<__hip_bfloat16*>(y)[i] = __float2bfloat16(v);
++                    else y[i] = (flags & 1) ? y[i] + v : v;
+                 }
+             }
+         }
+     }
+ }
+ 
+-// y [rows, n] fp32 (rows ldy apart) = (y +) x [rows, k] bf16 (rows ldx apart) . w^T, w bf16 [n, k]; a block of 256
+-// threads owns 32 output columns (grid n / 32, rounded up). k a multiple of 128; w and x's rows 16-byte aligned.
++// Last i32 keeps the old ABI: bit 0 accumulates fp32, bit 1 selects FP16 weights, bit 2 stores bf16
++// instead of fp32 (overwrite only). x is always bf16; both strides count elements, not bytes.
++// A block of 256 threads owns 32 output columns (grid n / 32, rounded up). k a multiple of 128; w and x's rows 16-byte aligned.
+ extern "C" __global__ void __launch_bounds__(256) tf_ds_dense_gemv(const uint16_t* w, const uint16_t* x, float* y, int32_t k,
+                                                                    int32_t n, int32_t rows, int64_t ldx, int64_t ldy,
+-                                                                   int32_t accumulate) {
++                                                                   int32_t flags) {
++    if (flags & 2) {
++        if (k % 256 == 0) tf_ds_dense_gemv_body<8, true>(w, x, y, k, n, rows, ldx, ldy, flags);
++        else tf_ds_dense_gemv_body<4, true>(w, x, y, k, n, rows, ldx, ldy, flags);
++        return;
++    }
+     if (k % 256 == 0)
+-        tf_ds_dense_gemv_body<8>(w, x, y, k, n, rows, ldx, ldy, accumulate);
++        tf_ds_dense_gemv_body<8>(w, x, y, k, n, rows, ldx, ldy, flags);
+     else
+-        tf_ds_dense_gemv_body<4>(w, x, y, k, n, rows, ldx, ldy, accumulate);
++        tf_ds_dense_gemv_body<4>(w, x, y, k, n, rows, ldx, ldy, flags);
+ }
+ 
+ // h [rows, width] bf16 (rows ldh apart) = silu(min(g, limit)) * clamp(u, -limit, limit) of g, u fp32 [rows, width]
+@@ -179,4 +190,4 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_dense_edit(const float*
+         const float v = g[j] * fmaf(-s, r[j], yr[j]);
+         orow[j] = accumulate ? orow[j] + v : v;
+     }
+-}
++}
+\ No newline at end of file
+diff --git a/zig/src/families/dsv41/checkpoint.zig b/zig/src/families/dsv41/checkpoint.zig
+index 4eb1b71..1860800 100644
+--- a/zig/src/families/dsv41/checkpoint.zig
++++ b/zig/src/families/dsv41/checkpoint.zig
+@@ -1,6 +1,6 @@
+ //! The checkpoint's tensors as the split takes them, by the loader's keys (plan.zig): whole, by input rows or by
+ //! output columns, in the dtypes the Python loader keeps, so each entry's bytes equal the lane's rank cache entry.
+-//! A dense projection (part "dense": the `.weight` tensor, bf16 [N, K]) is sliced the same way: its input rows are the
++//! A dense projection (part "dense": the `.weight` tensor, bf16 or f16 [N, K]) is sliced the same way: its input rows are the
+ //! weight's columns, its output columns the weight's rows.
+ const std = @import("std");
+ const core = @import("core");
+@@ -82,6 +82,19 @@ pub fn denseOf(sh: *const Shards, c: Config, dspark: bool) !plan.Dense {
+         const bit = @as(u64, 1) << @intCast(i);
+         if (sh.get(try std.fmt.bufPrint(&nb, "{s}.attn.wo_b.weight", .{p})) != null) dn.wo_b |= bit;
+         if (sh.get(try std.fmt.bufPrint(&nb, "{s}.ffn.shared_experts.w2.weight", .{p})) != null) dn.shared_w2 |= bit;
++        inline for (.{
++            .{ "comp_wkv", "attn.compressor.wkv" },
++            .{ "comp_wgate", "attn.compressor.wgate" },
++            .{ "idx_wk", "attn.indexer.wk" },
++            .{ "engram_wkv", "engram.wkv" },
++        }) |proj| {
++            if (sh.get(try std.fmt.bufPrint(&nb, "{s}.{s}.trellis", .{ p, proj[1] })) == null) {
++                if (sh.get(try std.fmt.bufPrint(&nb, "{s}.{s}.weight", .{ p, proj[1] }))) |t| {
++                    if (t.rank != 2 or t.dtype != .f16) return error.UnexpectedTensor;
++                    @field(dn, proj[0]) |= bit;
++                }
++            }
++        }
+     }
+     return dn;
+ }
+@@ -143,7 +156,15 @@ fn source(sh: *const Shards, k: Key, buf: []u8) !Source {
+         const tail = if (std.mem.eql(u8, k.part, "tr")) "trellis" else if (std.mem.eql(u8, k.part, "suh")) "suh" else if (std.mem.eql(u8, k.part, "svh")) "svh" else if (std.mem.eql(u8, k.part, "dense")) "weight" else return error.BadKey;
+         break :blk try std.fmt.bufPrint(buf, "{s}.{s}", .{ k.name, tail });
+     };
+-    return .{ .t = sh.get(name) orelse return error.MissingTensor, .name = name };
++    if (sh.get(name)) |t| return .{ .t = t, .name = name };
++    // Keep 1017 keys in both plans and caches, but use the physical name for shard spans.
++    const alias = if (std.mem.eql(u8, name, "mtp.2.markov_head.embed.weight"))
++        "mtp.2.markov_head.markov_w1.weight"
++    else if (std.mem.eql(u8, name, "mtp.2.markov_head.head.weight"))
++        "mtp.2.markov_head.markov_w2.weight"
++    else
++        return error.MissingTensor;
++    return .{ .t = sh.get(alias) orelse return error.MissingTensor, .name = alias };
+ }
+ 
+ /// The layout `key` reads into.
+@@ -157,8 +178,14 @@ pub fn describe(sh: *const Shards, key: []const u8) !Slice {
+         if (std.mem.eql(u8, k.part, "dense")) {
+             // [N, K]: output columns are the weight's rows, input rows its columns
+             if (s.t.rank != 2) return error.UnexpectedTensor;
+-            if (k.cols) |c| out.shape[0] = c[1] - c[0];
+-            if (k.rows) |r| out.shape[1] = r[1] - r[0];
++            if (k.cols) |c| {
++                if (c[0] == c[1] or c[1] > s.t.dim(0)) return error.BadSlice;
++                out.shape[0] = c[1] - c[0];
++            }
++            if (k.rows) |r| {
++                if (r[0] == r[1] or r[1] > s.t.dim(1)) return error.BadSlice;
++                out.shape[1] = r[1] - r[0];
++            }
+         } else if (std.mem.eql(u8, k.part, "tr")) {
+             if (k.rows) |r| out.shape[0] = (r[1] - r[0]) / 16;
+             if (k.cols) |c| out.shape[1] = (c[1] - c[0]) / 16;
+@@ -205,6 +232,16 @@ pub fn readFrom(sh: *const Shards, key: []const u8, bytes: ?[]const u8, out: []u
+         const from = try dtypeOf(t.dtype);
+         if (k.dtype == null or k.dtype.? == from) return @memcpy(out, t.bytes);
+         if (from == .f16 and k.dtype.? == .f32) return widenHalf(t.bytes, out);
++        if (from == .bf16 and k.dtype.? == .f32 and
++            (std.mem.endsWith(u8, k.name, ".engram.q_weight") or std.mem.endsWith(u8, k.name, ".engram.k_weight")))
++        {
++            // BF16 is the high half of F32; preserve signed zero and NaN payloads.
++            for (0..t.bytes.len / 2) |i| {
++                const bits = std.mem.readInt(u16, t.bytes[2 * i ..][0..2], .little);
++                std.mem.writeInt(u32, out[4 * i ..][0..4], @as(u32, bits) << 16, .little);
++            }
++            return;
++        }
+         return error.UnsupportedConversion;
+     }
+     const es = (try dtypeOf(t.dtype)).size();
+@@ -355,3 +392,52 @@ test "a dense weight's slices: input rows are its columns, output columns its ro
+     try read(&sh, "w|None|None|dense", &whole);
+     try std.testing.expectEqualSlices(u8, &body, &whole);
+ }
++test "Mia: detect F16 projections, slice Engram and keep canonical Markov cache keys" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const io = std.testing.io;
++    var tmp = std.testing.tmpDir(.{ .iterate = true });
++    defer tmp.cleanup();
++    const json =
++        \\{"layers.1.engram.wkv.weight":{"dtype":"F16","shape":[2,4],"data_offsets":[0,16]},
++        \\ "layers.1.engram.q_weight":{"dtype":"BF16","shape":[2],"data_offsets":[16,20]},
++        \\ "layers.1.engram.k_weight":{"dtype":"BF16","shape":[1],"data_offsets":[20,22]},
++        \\ "mtp.2.markov_head.markov_w1.weight":{"dtype":"F16","shape":[1],"data_offsets":[22,24]},
++        \\ "mtp.2.markov_head.markov_w2.weight":{"dtype":"F16","shape":[1],"data_offsets":[24,26]}}
++    ;
++    var file: [8 + json.len + 26]u8 = undefined;
++    std.mem.writeInt(u64, file[0..8], json.len, .little);
++    @memcpy(file[8..][0..json.len], json);
++    const body = file[8 + json.len ..];
++    for (body, 0..) |*v, i| v.* = @intCast(i);
++    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &file });
++    const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
++    var sh = try Shards.open(a, io, dir);
++    defer sh.close(io);
++    var why: @import("config.zig").Why = .{};
++    const c = try @import("config.zig").parse(a, @import("config.zig").test_config, &why);
++    const dn = try denseOf(&sh, c, true);
++    const w = try plan.wants(a, c, .{ .rank = 1, .world = 2 }, true, dn);
++    for (w) |x| {
++        if (std.mem.eql(u8, x.key, "layers.1.engram.wkv|None|(3072, 6144)|dense")) {
++            try std.testing.expectEqual(DType.f16, x.dtype.?);
++            break;
++        }
++    } else return error.MissingDenseProjection;
++    var out: [8]u8 = undefined;
++    try read(&sh, "layers.1.engram.wkv|None|(2, 4)|dense", &out);
++    try std.testing.expectEqualSlices(u8, &.{ 4, 5, 6, 7, 12, 13, 14, 15 }, &out);
++    try std.testing.expectError(error.BadSlice, describe(&sh, "layers.1.engram.wkv|None|(2, 5)|dense"));
++    try read(&sh, "layers.1.engram.q_weight|torch.float32", &out);
++    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 16, 17, 0, 0, 18, 19 }, &out);
++    try readFrom(&sh, "layers.1.engram.k_weight|torch.float32", body[20..22], out[0..4]);
++    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 20, 21 }, out[0..4]);
++    for ([_][]const u8{ "mtp.2.markov_head.embed.weight|None", "mtp.2.markov_head.head.weight|None" }, 0..) |key, i| {
++        const sp = try span(&sh, key);
++        const bytes = sp.file.map.memory[sp.offset..][0..sp.len];
++        try readFrom(&sh, key, bytes, out[0..2]);
++        try std.testing.expectEqualSlices(u8, body[22 + 2 * i ..][0..2], out[0..2]);
++    }
++    try std.testing.expectError(error.MissingTensor, describe(&sh, "mtp.1.markov_head.head.weight|None"));
++}
+diff --git a/zig/src/families/dsv41/dense.zig b/zig/src/families/dsv41/dense.zig
+index 90bbaa9..73e165c 100644
+--- a/zig/src/families/dsv41/dense.zig
++++ b/zig/src/families/dsv41/dense.zig
+@@ -1,8 +1,6 @@
+-//! Dense bf16 projections (weights.Linear.dense: a fine-tuned pack's attn.wo_b and shared expert's w2 in
+-//! layers 10-36, bf16 [N, K] by the rank's input rows): a decode / verify window's rows through dense.hip's GEMV (each
+-//! row's arithmetic independent of the window: the EXL3 decode paths' row invariance), a prompt chunk's through
+-//! hipBLAS GemmEx (bf16 in, fp32 compute and out), and the shared expert's activation (dense.hip's swiglu, the
+-//! reference Expert.forward's clamps and silu in fp32, then bf16).
++//! Dense [N, K] projections with bf16 inputs and fp32 accumulation. Decode and verify use row-invariant
++//! GEMV. Prompt chunks use the same kernel for native FP16 weights (compressor, index key and Engram),
++//! and hipBLAS GemmEx for bf16 wo_b and shared w2. The shared activation rounds to bf16 before w2.
+ const std = @import("std");
+ const gpu = @import("gpu");
+ const weights = @import("weights.zig");
+@@ -11,12 +9,37 @@ const blas = @import("blas.zig");
+ /// dense.hip's kernels (hip_load.zig binds them; absent from a kit without the dense group).
+ pub const Kernels = struct { gemv: gpu.Function, swiglu: gpu.Function, edit: ?gpu.Function = null }; // edit: newer kits
+ 
++pub fn required(lay: *const weights.Layer) bool {
++    for ([_]?weights.Linear{ lay.comp_wkv, lay.comp_wgate, lay.idx_wk, lay.engram_wkv }) |opt| {
++        if (opt) |l| if (l.dense != 0) return true;
++    }
++    return lay.wo_b.dense != 0 or (lay.shared != null and lay.shared.?.w2.dense != 0);
++}
++
+ /// The output columns a GEMV block owns (dense.hip: 8 waves of 4).
+ pub const block_cols = 32;
+ 
+-/// y [rows, l.n] fp32 (rows ldy floats apart) = x [rows, l.k] bf16 (rows ldx elements apart) . l^T, or y + that when
+-/// `accumulate` (one fp32 add a value).
+-pub fn gemv(k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, accumulate: bool) !void {
++/// The final i32's bit 0 retains the old accumulation ABI; bit 2 selects bf16 output.
++pub const Output = enum(i32) {
++    f32 = 0,
++    add_f32 = 1,
++    bf16 = 4,
++
++    fn flags(out: Output, fp16: bool) i32 {
++        return @backingInt(out) | (if (fp16) @as(i32, 2) else 0);
++    }
++};
++
++test "dense GEMV flags preserve legacy accumulation and independently select FP16 weights" {
++    try std.testing.expectEqual(0, Output.f32.flags(false));
++    try std.testing.expectEqual(1, Output.add_f32.flags(false));
++    try std.testing.expectEqual(2, Output.f32.flags(true));
++    try std.testing.expectEqual(3, Output.add_f32.flags(true));
++    try std.testing.expectEqual(6, Output.bf16.flags(true));
++}
++
++/// y [rows, l.n] = x [rows, l.k] bf16 . l^T. Both strides count elements of their own dtype.
++pub fn gemv(k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, out: Output) !void {
+     if (l.dense == 0) return error.NotDense;
+     if (rows == 0) return;
+     if (l.k % 128 != 0 or l.dense % 16 != 0 or ldx < l.k or ldy < l.n) return error.UnsupportedShape;
+@@ -29,7 +52,7 @@ pub fn gemv(k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx: us
+     a.add(@as(i32, @intCast(rows)));
+     a.add(@as(i64, @intCast(ldx)));
+     a.add(@as(i64, @intCast(ldy)));
+-    a.add(@as(i32, @intFromBool(accumulate)));
++    a.add(out.flags(l.fp16));
+     try gpu.launch.launch(k.gemv, .{ .grid = .{ .x = @intCast((l.n + block_cols - 1) / block_cols) }, .block = .{ .x = 256 } }, s, &a);
+ }
+ 
+@@ -37,6 +60,7 @@ pub fn gemv(k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx: us
+ pub fn gemm(b: *const blas.Blas, l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, accumulate: bool) !void {
+     if (l.dense == 0) return error.NotDense;
+     if (rows == 0) return;
++    if (l.fp16) return error.UnsupportedDType;
+     if (comptime gpu.backend == .hip) {
+         try b.gemmBf16(l.dense, x, ldx, y, ldy, rows, l.k, l.n, accumulate);
+     } else return error.NotPortedYet;
+diff --git a/zig/src/families/dsv41/exl3_experts.zig b/zig/src/families/dsv41/exl3_experts.zig
+index 2f0c60b..17d31e6 100644
+--- a/zig/src/families/dsv41/exl3_experts.zig
++++ b/zig/src/families/dsv41/exl3_experts.zig
+@@ -201,6 +201,10 @@ pub const PfPlan = struct {
+ /// weights.Experts.k2_masks) or the shapes are not (a 2D node's halves stay on exl3_experts2d).
+ pub fn pfPlan(ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) ?PfPlan {
+     const masks = ex.k2_masks orelse return null;
++    // exl3_pf.hip instantiates only integer widths 2..6. Route other
++    // mixes to the grouped MMA/rows kernels which decode half bits directly.
++    const fixed: u32 = (1 << 4) | (1 << 6) | (1 << 8) | (1 << 10) | (1 << 12);
++    if ((masks[0] | masks[1]) & ~fixed != 0) return null;
+     const d: usize = ex.dims;
+     const i: usize = ex.width;
+     const e: usize = ex.count;
+@@ -610,6 +614,10 @@ test "a TP2 DeepSeek-V4.1 rank's prompt experts on the AMD kit" {
+     const sz = Scratch.sizes(2048, 7, 5120, 1152, 385);
+     try std.testing.expect(sz[12] >= 12 * plan.args.maxjobs and sz[13] == 8 * 1025 and sz[11] == 4 * 14336);
+     try std.testing.expect(sz[3] >= 4 * 2048 * 7 * 5120);
++    // Mia 1214: the fixed-bit prompt kernels do not implement half-bit experts.
++    ex.k2_masks = .{ 1 << 5 | 1 << 8, 1 << 5 | 1 << 10 };
++    try std.testing.expect(pfPlan(ex, sc, 0x100, 5120, 0x200, 0x300, 0x400, 2048, 10) == null);
++    ex.k2_masks = .{ 1 << 6 | 1 << 8, 1 << 6 | 1 << 10 };
+     // a 2D node's halves stay on exl3_experts2d
+     ex.width = 640;
+     try std.testing.expect(pfPlan(ex, sc, 0x100, 5120, 0x200, 0x300, 0x400, 2048, 10) == null);
+diff --git a/zig/src/families/dsv41/hip_load.zig b/zig/src/families/dsv41/hip_load.zig
+index 0347c41..37d2204 100644
+--- a/zig/src/families/dsv41/hip_load.zig
++++ b/zig/src/families/dsv41/hip_load.zig
+@@ -63,7 +63,7 @@ pub const params = struct {
+     // exl3_experts.zig (a/b: gate and up, or down twice)
+     pub const GroupCount = extern struct { pick: u64, counts: u64, p: i32 };
+     // dense.zig (p-par, dense.hip)
+-    pub const DenseGemv = extern struct { w: u64, x: u64, y: u64, k: i32, n: i32, rows: i32, ldx: i64, ldy: i64, accumulate: i32 };
++    pub const DenseGemv = extern struct { w: u64, x: u64, y: u64, k: i32, n: i32, rows: i32, ldx: i64, ldy: i64, flags: i32 };
+     pub const DenseSwiglu = extern struct { g: u64, u: u64, ld: i64, h: u64, ldh: i64, rows: i32, width: i32, limit: f32 };
+     pub const DenseEdit = extern struct { r: u64, g: u64, alpha: f32, y: u64, ldy: i64, out: u64, ldo: i64, n: i32, accumulate: i32 };
+     pub const GroupPlace = extern struct { pick: u64, counts: u64, ids: u64, count: u64, members: u64, p: i32, slots: i32, e: i32, maxm: i32 };
+@@ -427,7 +427,7 @@ test "a 99.81 MHz wall clock is 10.019 ns a tick in 32.32" {
+ 
+ /// The launches the packing tests saw, in order (a fake runtime accepts each one after launch.before records it).
+ const seen = struct {
+-    const Launch = struct { handle: usize, count: usize, offsets: [32]u16, sizes: [32]u16 };
++    const Launch = struct { handle: usize, count: usize, offsets: [32]u16, sizes: [32]u16, last: ?u64 };
+     var launches: [16]Launch = undefined;
+     var n: usize = 0;
+ };
+@@ -437,6 +437,7 @@ fn record(f: gpu.Function, _: gpu.Config, args: *const gpu.Args) gpu.Error!void
+     seen.n += 1;
+     l.handle = @intFromPtr(f.handle);
+     l.count = args.count;
++    l.last = args.integer(args.count -| 1);
+     @memcpy(l.offsets[0..args.count], args.offsets[0..args.count]);
+     @memcpy(l.sizes[0..args.count], args.sizes[0..args.count]);
+ }
+@@ -479,6 +480,50 @@ fn fake(next: *usize) gpu.Function {
+     return .{ .d = &fake_driver, .handle = @ptrFromInt(next.*) };
+ }
+ 
++test "dense decode group bypasses EXL3 counters and stores index keys in bf16" {
++    const prompt = @import("prompt.zig");
++    const saved = gpu.launch.before;
++    defer gpu.launch.before = saved;
++    gpu.launch.before = record;
++    fake_driver.api.hipModuleLaunchKernel = accept;
++    var n: usize = 0x1000;
++    const dk: dense_mod.Kernels = .{ .gemv = fake(&n), .swiglu = fake(&n) };
++    var e: prompt.Engine = undefined;
++    e.dk = &dk;
++    e.s = .{ .d = &fake_driver, .handle = @ptrFromInt(0x20) };
++    var ch: prompt.Chunk = undefined;
++    ch.n_counters = 0;
++    ch.gxh = 0;
++    const l: weights.Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 512, .n = 128, .k2 = 0, .dense = 0x10000 };
++    try expectPacked(prompt.grouped(&e, &ch, 6, &.{l}, &.{0x1000}, &.{512}, &.{0x2000}, &.{128}, &.{.bf16}), .{.{ dk.gemv, params.DenseGemv }});
++    try std.testing.expectEqual(4, seen.launches[0].last.?);
++    ch.n = 129;
++    try expectPacked(prompt.mm(&e, &ch, l, 0x1000, 512, 0x2000, .bf16, 128), .{.{ dk.gemv, params.DenseGemv }});
++    try std.testing.expectEqual(4, seen.launches[0].last.?);
++    var half = l;
++    half.fp16 = true;
++    try expectPacked(prompt.grouped(&e, &ch, 6, &.{ half, half }, &.{ 0x1000, 0x1000 }, &.{ 512, 512 }, &.{ 0x2000, 0x3000 }, &.{ 128, 128 }, &.{ .bf16, .f32 }), .{ .{ dk.gemv, params.DenseGemv }, .{ dk.gemv, params.DenseGemv } });
++    try std.testing.expectEqual(6, seen.launches[0].last.?);
++    try std.testing.expectEqual(2, seen.launches[1].last.?);
++    try expectPacked(prompt.mm(&e, &ch, half, 0x1000, 512, 0x2000, .fp32, 128), .{.{ dk.gemv, params.DenseGemv }});
++    try std.testing.expectEqual(2, seen.launches[0].last.?);
++    try expectPacked(prompt.mm(&e, &ch, half, 0x1000, 512, 0x2000, .bf16, 128), .{.{ dk.gemv, params.DenseGemv }});
++    try std.testing.expectEqual(6, seen.launches[0].last.?);
++
++    // A compressor alongside EXL3 attention projections: only the latter need rotation and counters.
++    var lg: exl3_linear.Kernels = .{ .module = undefined, .rot_many = fake(&n), .kit_owned = true };
++    const gl = fake(&n);
++    lg.glinear[6][exl3_linear.codebook_mul1] = .{ gl, gl };
++    e.lin = &lg;
++    const q: weights.Linear = .{ .words = 0x4000, .suh = 0x5000, .svh = 0x6000, .k = 5120, .n = 1536, .k2 = 6 };
++    ch.gxh = 0x7000;
++    ch.gz = 0x8000;
++    ch.n_counters = 1;
++    ch.counters[0] = .{ .words = q.words, .ptr = 0x9000 };
++    half.k = q.k;
++    try expectPacked(prompt.grouped(&e, &ch, 6, &.{ half, q }, &.{ 0x1000, 0x1000 }, &.{ 5120, 5120 }, &.{ 0x2000, 0x3000 }, &.{ 128, 1536 }, &.{ .f32, .bf16 }), .{ .{ dk.gemv, params.DenseGemv }, .{ lg.rot_many, params.Exl3RotMany }, .{ gl, params.Exl3GLinear } });
++}
++
+ test "every launcher packs exactly the parameter list its kernel is bound with" {
+     const saved = gpu.launch.before;
+     defer gpu.launch.before = saved;
+@@ -537,7 +582,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with"
+     // dense.hip, on a dense pack's shapes (wo_b's rank slice [5120, 4096]; the shared expert's 1152)
+     const dk: dense_mod.Kernels = .{ .gemv = fake(&n), .swiglu = fake(&n), .edit = fake(&n) };
+     const dl: @import("weights.zig").Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 5120, .k2 = 0, .dense = 0x10000 };
+-    try expectPacked(dense_mod.gemv(&dk, s, dl, 0x1000, 4096, 0x2000, 5120, 6, true), .{.{ dk.gemv, p.DenseGemv }});
++    try expectPacked(dense_mod.gemv(&dk, s, dl, 0x1000, 4096, 0x2000, 5120, 6, .add_f32), .{.{ dk.gemv, p.DenseGemv }});
+     try expectPacked(dense_mod.swiglu(&dk, s, 0x1000, 0x2000, 1152, 0x3000, 1152, 6, 1152, 10.0), .{.{ dk.swiglu, p.DenseSwiglu }});
+     // the edit (edit.zig) of a block's wo_b output in place, and of its shared down's added to the MoE sum
+     try expectPacked(dense_mod.edit(&dk, s, .{ .r = 0x1000, .g = 0x2000, .alpha = 6.0 }, 0x3000, 5120, 0x3000, 5120, 5120, 6, false), .{.{ dk.edit.?, p.DenseEdit }});
+@@ -657,6 +702,13 @@ test "coverage names each missing specialization the weights reach, once" {
+     var layers = [_]weights.Layer{.{ .idx = 0, .ratio = 4, .wq_a = lin(8), .wq_b = lin(10), .wkv = lin(12), .wo_a = .{ lin(16), lin(16), lin(16), lin(16) }, .wo_b = lin(8), .experts = ex }};
+     var w: weights.Weights = .{ .gpa = std.testing.allocator, .head = lin(16), .layers = &layers };
+     try coverage(&w, &pf, &lg, &xk);
++    try std.testing.expect(!dense_mod.required(&layers[0]));
++    inline for (.{ "comp_wkv", "comp_wgate", "idx_wk", "engram_wkv" }) |field| {
++        @field(layers[0], field) = .{ .words = 0, .suh = 0, .svh = 0, .k = 512, .n = 128, .k2 = 0, .dense = 0x10000 };
++        try std.testing.expect(dense_mod.required(&layers[0]));
++        try coverage(&w, &pf, &lg, &xk);
++        @field(layers[0], field) = null;
++    }
+     // a K2 the kit lacks on two linears: four misses (glinear and unpack each), two specializations named
+     layers[0].wq_b = lin(6);
+     layers[0].wkv = lin(6);
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index 8be140d..e2e4c2d 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -1103,7 +1103,8 @@ pub const Lanes = struct {
+         }
+         // where this pass keeps states: the cache's marks and its last chunk end before the replay (the served lane's
+         // kept prompt), each at the chunk end at or before it
+-        const last_end = @min(replay, len - 1) / model.chunk_rows * model.chunk_rows;
++        const stride = if (keyed and s.reuse.hook != null and spans.items.len == 0) self.tailStride() else model.chunk_rows;
++        const last_end = tail_step.end(@min(replay, len - 1), stride);
+         // sf-disk: a pass that keeps states writes its finished blocks as it goes (diskStream)
+         if (self.passDisk()) |d| d.streaming = d.passing and !d.off and s.reuse.hook != null and last_end >= d.settings.min_tokens;
+         m.fill_seq = seq.items;
+@@ -1203,7 +1204,7 @@ pub const Lanes = struct {
+     fn chunkBegin(self: *Lanes) !ChunkFrame {
+         const f = &self.fill.?;
+         if (f.away) try self.fillResume();
+-        const n = @min(model.chunk_rows, f.len - f.start);
++        const n = if (self.tailStride() < model.chunk_rows) tail_step.rows(f.start, f.len, f.last_end) else @min(model.chunk_rows, f.len - f.start);
+         const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n) };
+         if (try self.begin(.fill_chunk)) {
+             try cf.write(&self.wire, self.gpa);
+@@ -1483,12 +1484,19 @@ pub const Lanes = struct {
+         return true;
+     }
+ 
++    const tail_step = @import("tail_step.zig");
++    fn tailStride(self: *const Lanes) usize {
++        if (self.disk != null or model.chunk_rows != 2048) return model.chunk_rows;
++        const opt = std.mem.span(std.c.getenv("LOCAL_SF_TAIL") orelse return model.chunk_rows);
++        return tail_step.parse(opt);
++    }
++
+     /// Why a kept state does not restore for `len` tokens (null: live, not stale, at a chunk end before the replay).
+     fn refusal(self: *const Lanes, sn: *const Snap, len: usize) ?Refusal {
+         if (std.mem.indexOfScalar(*Snap, self.snaps.items, @constCast(sn)) == null) return .dropped;
+         if (sn.stale) return .stale;
+         if (sn.at == 0 or sn.at >= len) return .short;
+-        if (sn.at % model.chunk_rows != 0) return .off_chunk;
++        if (sn.at % self.tailStride() != 0) return .off_chunk;
+         if (sn.at > len -| self.m.cfg.window) return .near_end;
+         return null;
+     }
+@@ -1630,7 +1638,7 @@ pub const Lanes = struct {
+         const self = of(ptr);
+         const s: *const lanes.Stream = @ptrCast(@alignCast(owner orelse return error.NoStream));
+         const l = self.streams.getPtr(s) orelse return error.UnknownStream;
+-        if (at == 0 or at % model.chunk_rows != 0 or at > s.prompt_len -| self.m.cfg.window) return error.NotAChunkEnd;
++        if (at == 0 or at % self.tailStride() != 0 or at > s.prompt_len -| self.m.cfg.window) return error.NotAChunkEnd;
+         const key = keyOf(s) orelse return error.NoCacheKey; // (a prompt with images and no key keeps nothing)
+         const sn = try self.gpa.create(Snap);
+         errdefer self.gpa.destroy(sn);
+diff --git a/zig/src/families/dsv41/layer_main.zig b/zig/src/families/dsv41/layer_main.zig
+index 6c9c907..44de746 100644
+--- a/zig/src/families/dsv41/layer_main.zig
++++ b/zig/src/families/dsv41/layer_main.zig
+@@ -638,6 +638,7 @@ pub fn main(init: std.process.Init) !u8 {
+     const aux_which: dsv41.tri_aux.Which = if (gpu.backend == .hip) try dsv41.tri_aux.Which.fromEnv() else .triton;
+     var aux_name: [32]u8 = undefined;
+     var aux: dsv41.tri_aux.Aux = .{};
++    var dk: ?dsv41.dense.Kernels = null;
+     // the rounds' mixes without the side work (TF_DS_HC_INLINE or --hc-inline, as the server: Round.useSide refuses it)
+     dsv41.tri_hc.inline_mix = try dsv41.tri_hc.inlineSetting(hc_inline);
+ 
+@@ -715,6 +716,10 @@ pub fn main(init: std.process.Init) !u8 {
+         lg = try dsv41.hip_load.exl3Linear(kit);
+         exk = try dsv41.hip_load.exl3Experts(kit);
+         try dsv41.hip_load.coverage(&w, &pf, &lg, &exk);
++        dk = try dsv41.hip_load.dense(kit);
++        if (dk == null) for (w.layers) |*lay| {
++            if (dsv41.dense.required(lay)) return error.MissingKernel;
++        };
+         aux = try dsv41.hip_load.aux(kit, aux_which);
+         try w_out.print("{{\"rank\": {d}, \"aux\": \"{s}\"}}\n", .{ rank, aux_which.name(&aux_name) });
+         try w_out.flush();
+@@ -790,7 +795,7 @@ pub fn main(init: std.process.Init) !u8 {
+     // HIP: host bytes reach the device through a pinned staging ring (prompt.upload)
+     var staging: ?gpu.Staging = if (gpu.backend == .hip) try gpu.Staging.init(&driver, 4 << 20) else null;
+     defer if (staging) |*x| x.deinit();
+-    var eng: prompt.Engine = .{ .d = &driver, .s = stream, .t = .{ .set = &set, .stream = stream, .aux = if (gpu.backend == .hip) &aux else null }, .blas = undefined, .comm = &coll_, .pf = &pf, .lin = &lg, .ex = &exk, .ops = &ops, .exact = &ex, .c = &cfg, .w = &w, .world = sp.world, .plain = rope, .compressed = rope_c, .two = if (gpu.features.world4) (if (two) |*t| t else null) else null, .staging = if (staging) |*x| x else null };
++    var eng: prompt.Engine = .{ .d = &driver, .s = stream, .t = .{ .set = &set, .stream = stream, .aux = if (gpu.backend == .hip) &aux else null }, .blas = undefined, .comm = &coll_, .pf = &pf, .lin = &lg, .dk = if (dk) |*k| k else null, .ex = &exk, .ops = &ops, .exact = &ex, .c = &cfg, .w = &w, .world = sp.world, .plain = rope, .compressed = rope_c, .two = if (gpu.features.world4) (if (two) |*t| t else null) else null, .staging = if (staging) |*x| x else null };
+     // TP2 with --rdma: the decode gathers over the RDMA ring (the served lane's), their bytes checked as NCCL's were
+     var tp2_mod: ?gpu.Module = null;
+     defer if (tp2_mod) |*mm| mm.unload();
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index c8dc2e6..aacf589 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -446,9 +446,9 @@ pub const Model = struct {
+         // the paced L2 prefetch needs its kernel: CUDA's tf_ds_l2_prefetch_kernel, on HIP the kit's exl3.l2_prefetch
+         // (a touch into the 32 MB memory-side cache); a kit without it refuses TF_DS_L2_PREFETCH here
+         if (o.prefetch and m.ops.l2_prefetch == null) return error.NoL2Prefetch;
+-        // a checkpoint with dense projections (a fine-tuned pack's wo_b / shared w2) needs dense.hip's kernels: refused
++        // A checkpoint with any dense projection needs dense.hip's kernels: refused
+         // here, not at its first round (a CUDA build has none)
+-        for (m.w.layers) |lay| if ((lay.wo_b.dense != 0 or (lay.shared != null and lay.shared.?.w2.dense != 0)) and m.dk == null) {
++        for (m.w.layers) |lay| if (dense.required(&lay) and m.dk == null) {
+             std.log.err("layer {d} has a dense projection and the kit has no dense.gemv / dense.swiglu", .{lay.idx});
+             return error.MissingKernel;
+         };
+diff --git a/zig/src/families/dsv41/plan.zig b/zig/src/families/dsv41/plan.zig
+index fee6ad3..82037a8 100644
+--- a/zig/src/families/dsv41/plan.zig
++++ b/zig/src/families/dsv41/plan.zig
+@@ -92,12 +92,15 @@ pub const Split = struct {
+ 
+ pub const ExpertParts = struct { half: [2]usize, gu: [2]usize, dcols: ?[2]usize };
+ 
+-/// The blocks whose attn.wo_b and ffn.shared_experts.w2 the checkpoint stores dense (a `.weight` tensor, bf16 [N, K],
+-/// in place of the EXL3 parts: a dense pack's layers 10-36): bit i for block i (a DSpark stage j is
+-/// block layers + j). checkpoint.denseOf reads it off the shards; the EXL3 pack has none.
++/// One bit per block (DSpark stage j is layers + j) with a dense [N, K] weight instead of EXL3.
++/// wo_b and shared_w2 are BF16; Mia compressor, indexer and Engram projections are F16.
+ pub const Dense = struct {
+     wo_b: u64 = 0,
+     shared_w2: u64 = 0,
++    comp_wkv: u64 = 0,
++    comp_wgate: u64 = 0,
++    idx_wk: u64 = 0,
++    engram_wkv: u64 = 0,
+ 
+     pub fn has(set: u64, i: usize) bool {
+         return i < 64 and (set >> @intCast(i)) & 1 != 0;
+@@ -152,10 +155,15 @@ const Builder = struct {
+         }
+     }
+ 
+-    /// A dense projection's slice: `prefix|cols|rows|dense`, bf16 [N, K] of its output columns (N) and input rows (K).
+-    fn dense(b: *Builder, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !void {
++    /// A dense projection's slice: `prefix|cols|rows|dense`, [N, K] of its output columns (N) and input rows (K).
++    fn dense(b: *Builder, dtype: DType, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !void {
+         var buf: [256]u8 = undefined;
+-        try b.out.append(b.a, .{ .key = try b.a.dupe(u8, try partKey(&buf, prefix, cols, rows, "dense")), .dtype = .bf16 });
++        try b.out.append(b.a, .{ .key = try b.a.dupe(u8, try partKey(&buf, prefix, cols, rows, "dense")), .dtype = dtype });
++    }
++
++    fn projection(b: *Builder, fp16: bool, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize, k: ?usize, n: ?usize) !void {
++        if (fp16) return b.dense(.f16, prefix, cols, rows);
++        return b.exl3(prefix, cols, rows, k, n);
+     }
+ 
+     fn fmt(b: *Builder, comptime f: []const u8, args: anytype) ![]const u8 {
+@@ -184,18 +192,18 @@ fn block(b: *Builder, c: Config, s: Split, p: []const u8, i: usize, experts: usi
+         try b.exl3(try b.fmt("{s}.attn.wo_a.slice.{d}", .{ p, g }), null, null, c.heads / c.o_groups * c.head_dim, c.o_lora);
+     }
+     if (Dense.has(dn.wo_b, i)) {
+-        try b.dense(try b.fmt("{s}.attn.wo_b", .{p}), s.woBCols(c), s.range(gl * c.o_lora));
++        try b.dense(.bf16, try b.fmt("{s}.attn.wo_b", .{p}), s.woBCols(c), s.range(gl * c.o_lora));
+     } else try b.exl3(try b.fmt("{s}.attn.wo_b", .{p}), s.woBCols(c), s.range(gl * c.o_lora), null, d);
+     if (c.kv_sources.has(i)) {
+-        try b.exl3(try b.fmt("{s}.attn.compressor.wkv", .{p}), null, null, d, null);
++        try b.projection(Dense.has(dn.comp_wkv, i), try b.fmt("{s}.attn.compressor.wkv", .{p}), null, null, d, null);
+         try b.plain(try b.fmt("{s}.attn.compressor.norm.weight", .{p}), null);
+-        if (c.ratios[i] > 1) try b.exl3(try b.fmt("{s}.attn.compressor.wgate", .{p}), null, null, d, null);
++        if (c.ratios[i] > 1) try b.projection(Dense.has(dn.comp_wgate, i), try b.fmt("{s}.attn.compressor.wgate", .{p}), null, null, d, null);
+     }
+     if (c.index_sources.has(i)) {
+         try b.exl3(try b.fmt("{s}.attn.indexer.wq_b", .{p}), null, null, c.q_lora, null);
+         try b.plain(try b.fmt("{s}.attn.indexer.weights_proj.weight", .{p}), .f32);
+         if (c.kv_sources.has(i)) {
+-            try b.exl3(try b.fmt("{s}.attn.indexer.wk", .{p}), null, null, c.head_dim, c.index_head_dim);
++            try b.projection(Dense.has(dn.idx_wk, i), try b.fmt("{s}.attn.indexer.wk", .{p}), null, null, c.head_dim, c.index_head_dim);
+             try b.plain(try b.fmt("{s}.attn.indexer.k_norm.weight", .{p}), null);
+         }
+     }
+@@ -208,11 +216,11 @@ fn block(b: *Builder, c: Config, s: Split, p: []const u8, i: usize, experts: usi
+         try b.exl3(try b.fmt("{s}.w1", .{ep}), xp.gu, null, d, null);
+         try b.exl3(try b.fmt("{s}.w3", .{ep}), xp.gu, null, d, null);
+         if (e == experts and Dense.has(dn.shared_w2, i)) {
+-            try b.dense(try b.fmt("{s}.w2", .{ep}), xp.dcols, xp.half);
++            try b.dense(.bf16, try b.fmt("{s}.w2", .{ep}), xp.dcols, xp.half);
+         } else try b.exl3(try b.fmt("{s}.w2", .{ep}), xp.dcols, xp.half, null, d);
+     }
+     if (c.engram_layers.has(i)) {
+-        try b.exl3(try b.fmt("{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)), null, null);
++        try b.projection(Dense.has(dn.engram_wkv, i), try b.fmt("{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)), null, null);
+         try b.plain(try b.fmt("{s}.engram.q_weight", .{p}), .f32);
+         try b.plain(try b.fmt("{s}.engram.k_weight", .{p}), .f32);
+     }
+diff --git a/zig/src/families/dsv41/prompt.zig b/zig/src/families/dsv41/prompt.zig
+index 3c21124..071c1bb 100644
+--- a/zig/src/families/dsv41/prompt.zig
++++ b/zig/src/families/dsv41/prompt.zig
+@@ -491,7 +491,7 @@ pub const Chunk = struct {
+             }
+             for (ls) |ol| {
+                 const l = ol orelse continue;
+-                if (l.dense != 0) continue; // (hipBLAS reads it as it is)
++                if (l.dense != 0) continue; // GEMV and hipBLAS read dense weights directly
+                 max_xk = @max(max_xk, l.k);
+                 max_kn = @max(max_kn, @as(usize, l.k) * l.n);
+             }
+@@ -644,12 +644,24 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
+     if (m == 0 or m > 128 or ls.len > 8) return error.NotADecodeWindow;
+     var calls: [8]exl3_linear.Call = undefined;
+     var off: usize = 0;
++    var count: usize = 0;
+     for (ls, 0..) |l, i| {
+-        calls[i] = .{ .layer = l, .x = xs[i], .ldx = @intCast(ldxs[i]), .x_dtype = .bf16, .xh = ch.gxh + off * 2, .y = outs[i], .ldy = @intCast(ldos[i]), .y_dtype = types[i], .counters = try counterOf(ch, l) };
++        if (l.dense != 0) {
++            const out: dense.Output = switch (types[i]) {
++                .bf16 => .bf16,
++                .f32 => .f32,
++                .f16 => return error.UnsupportedDType,
++            };
++            try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, l, xs[i], ldxs[i], outs[i], ldos[i], m, out);
++            continue;
++        }
++        calls[count] = .{ .layer = l, .x = xs[i], .ldx = @intCast(ldxs[i]), .x_dtype = .bf16, .xh = ch.gxh + off * 2, .y = outs[i], .ldy = @intCast(ldos[i]), .y_dtype = types[i], .counters = try counterOf(ch, l) };
++        count += 1;
+         off += m * l.k;
+     }
+-    try exl3_linear.rotMany(e.lin, e.s, calls[0..ls.len], m, true);
+-    try exl3_linear.glinear(e.lin, e.s, calls[0..ls.len], m, ch.gz, true, true);
++    if (count == 0) return;
++    try exl3_linear.rotMany(e.lin, e.s, calls[0..count], m, true);
++    try exl3_linear.glinear(e.lin, e.s, calls[0..count], m, ch.gz, true, true);
+ }
+ 
+ /// Exl3Group.rotated on m rows already rotated into each call's xh (a kernel that folds the rotation in wrote them):
+@@ -800,8 +812,9 @@ pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
+ /// mm(layer, x, out_dtype) of m rows: the prompt GEMM beyond 128 rows, the layer's own group (GROUPED) up to 128.
+ fn mmRows(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x: u64, ldx: usize, out: u64, out_type: tri_markov.OutType, os: usize) !void {
+     if (l.dense != 0) {
+-        // a dense projection (fp32 out: wo_b, the shared expert's down): hipBLAS for every prompt chunk
+-        if (out_type != .fp32) return error.UnsupportedDType;
++        // Mixed FP16 weights and bf16 inputs cannot use the all-bf16 hipBLAS path.
++        if (l.fp16 or out_type == .bf16)
++            return dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, l, x, ldx, out, os, m, if (out_type == .bf16) .bf16 else .f32);
+         return dense.gemm(e.blas, l, x, ldx, out, os, m, false);
+     }
+     if (m > 128) return exl3_prefill.matmul(e.pf, e.t, ch.ws, l, x, .bf16, ldx, out, out_type, os, m);
+@@ -1236,7 +1249,7 @@ pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x
+         } else try mm(e, ch, sh.w2, b.h, iw, b.y, .fp32, d);
+         return dense.edit(dk, e.s, ed, b.y, d, out, d, d, n, true);
+     }
+-    if (window) return dense.gemv(dk, e.s, sh.w2, b.h, iw, out, d, n, true);
++    if (window) return dense.gemv(dk, e.s, sh.w2, b.h, iw, out, d, n, .add_f32);
+     try dense.gemm(e.blas, sh.w2, b.h, iw, out, d, n, true);
+ }
+ 
+@@ -1600,12 +1613,17 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
+     }
+ }
+ 
+-/// Column half `half` of a linear (N a multiple of 256): its 128-column strips' words and its svh, with the whole
++/// Column half `half`: contiguous dense rows, or EXL3 strips and svh (N a multiple of 256) with the whole
+ /// linear's decode plan (plan_n), so each column is computed exactly as by the whole.
+ fn colHalf(l: weights.Linear, half: usize) weights.Linear {
+-    const s = exl3_linear.strides(l);
+     const hn = l.n / 2;
+     var p = l;
++    if (l.dense != 0) {
++        p.dense += half * hn * l.k * 2;
++        p.n = hn;
++        return p;
++    }
++    const s = exl3_linear.strides(l);
+     p.words = l.words + half * (hn / 128) * @as(u64, @intCast(s[1])) * 4;
+     p.svh = l.svh + half * hn * 2;
+     p.n = hn;
+@@ -1613,6 +1631,14 @@ fn colHalf(l: weights.Linear, half: usize) weights.Linear {
+     return p;
+ }
+ 
++test "dense Engram halves select contiguous output rows" {
++    const l: weights.Linear = .{ .k = 512, .n = 1024, .dense = 0x10000, .k2 = 0, .words = 0, .suh = 0, .svh = 0 };
++    try std.testing.expectEqual(l.dense, colHalf(l, 0).dense);
++    const right = colHalf(l, 1);
++    try std.testing.expectEqual(l.n / 2, right.n);
++    try std.testing.expectEqual(l.dense + right.n * l.k * 2, right.dense);
++}
++
+ /// A profile's clock after the stream drains (prompt Engram split).
+ fn pstamp(e: *const Engine, eh: *const EngramHost) u64 {
+     e.s.synchronize() catch {};
+diff --git a/zig/src/families/dsv41/round.zig b/zig/src/families/dsv41/round.zig
+index e71b590..f8f1f5b 100644
+--- a/zig/src/families/dsv41/round.zig
++++ b/zig/src/families/dsv41/round.zig
+@@ -582,7 +582,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
+     const ring = rings[li];
+     const ring_rows = c.window + ring_extra;
+     const pos = rd.pos;
+-    // attn_in: wq_a, wkv and (a kv source of a compressed layer) the compressor's, one group
++    // attn_in: grouped runs native compressor weights separately, keeping the EXL3 linears together
+     const has_comp = ratio != 0 and lay.comp_wkv != null;
+     const ck_dt: exl3_linear.DType = if (ratio == 1) .bf16 else .f32;
+     {
+@@ -798,7 +798,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
+     if (two2d(e)) |tw| try round2d.woExchange(tw, e, rd.xb, R); // 2D: the column partner's half of wo_b's input rows
+     try rd.mark(e, .a_x);
+     if (dense_wo_b) {
+-        try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, rd.u, uw, rd.attnOut(e), c.hidden, R, false);
++        try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, rd.u, uw, rd.attnOut(e), c.hidden, R, .f32);
+     } else {
+         var cb_call = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xb, .y = rd.attnOut(e), .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
+         try prompt.groupedRotated(e, ch, R, &cb_call);
+@@ -848,7 +848,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
+     } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, prefetch_budget);
+ }
+ 
+-/// An EXL3 linear's words: their first byte and length (k * n values of k2 / 2 bits); a dense one's bf16 weight.
++/// An EXL3 linear's words: their first byte and length (k * n values of k2 / 2 bits); a dense one's bf16 or fp16 weight.
+ fn linearBytes(l: weights.Linear) [2]u64 {
+     if (l.dense != 0) return .{ l.dense, @as(u64, l.k) * l.n * 2 };
+     return .{ l.words, @as(u64, l.k) * l.n * l.k2 / 16 };
+diff --git a/zig/src/families/dsv41/weights.zig b/zig/src/families/dsv41/weights.zig
+index ba5de51..c35de56 100644
+--- a/zig/src/families/dsv41/weights.zig
++++ b/zig/src/families/dsv41/weights.zig
+@@ -18,9 +18,9 @@ const span_piece = 64 << 20;
+ /// An EXL3 linear in the strips layout: words int32 [N/128, K/16, 8, 8 * bits], fp16 suh [K] and svh [N].
+ /// plan_n: the N its decode plan is made for, when not n: a 2D node's column part of a TP2 slice keeps that slice's
+ /// plan (linear.py pinned plans), so its columns sum in the slice's K order.
+-/// dense: a projection the checkpoint stores as a bf16 weight [N, K] (a fine-tuned pack's wo_b and shared
+-/// w2; checkpoint.zig part "dense"): its rows on the device, words / suh / svh / k2 zero; dense.zig runs it.
+-pub const Linear = struct { words: u64, suh: u64, svh: u64, k: u32, n: u32, k2: u32, plan_n: u32 = 0, dense: u64 = 0 };
++/// dense: a projection the checkpoint stores as a BF16 or native F16 (fp16 = true) weight [N, K] (see
++/// checkpoint.zig part "dense"): its rows on the device, words / suh / svh / k2 zero; dense.zig runs it.
++pub const Linear = struct { words: u64, suh: u64, svh: u64, k: u32, n: u32, k2: u32, plan_n: u32 = 0, dense: u64 = 0, fp16: bool = false };
+ 
+ /// A block's shared expert run alone (its w2 dense, or EXL3 with an edit of its output: not in the grouped experts'
+ /// table): gate and up EXL3 by output columns as the table's entries are split, down by input rows.
+@@ -317,25 +317,43 @@ const Loader = struct {
+         };
+     }
+ 
+-    /// A dense projection's slice (plan.zig Builder.dense: `prefix|cols|rows|dense`, bf16 [N, K]) as it is.
+-    fn dense(L: *Loader, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !Linear {
++    // Mia retains EXL3 on some blocks; prefer it when both representations exist, as denseOf does.
++    fn projection(L: *Loader, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize, k: usize, n: usize) !Linear {
+         var kb: [256]u8 = undefined;
+-        var nb: [256]u8 = undefined;
++        if (L.has(try plan.partKey(&kb, prefix, cols, rows, "tr"))) return L.linear(prefix, cols, rows);
+         const key = try plan.partKey(&kb, prefix, cols, rows, "dense");
++        const layout = try L.denseLayout(key, .f16);
++        if (layout.k != k or layout.n != n) return error.UnexpectedTensor;
++        return L.uploadDense(prefix, key, layout);
++    }
++
++    fn denseLayout(L: *const Loader, key: []const u8, dtype: rank_cache.DType) !Linear {
+         const nk: [2]usize = switch (L.src) {
+             .cache => |c| blk: {
+                 const e = c.index.get(key) orelse return error.MissingEntry;
+-                if (e.rank != 2 or e.dtype != .bf16) return error.UnexpectedTensor;
++                if (e.rank != 2 or e.dtype != dtype) return error.UnexpectedTensor;
+                 break :blk .{ e.shape[0], e.shape[1] };
+             },
+             .shards => |sh| blk: {
+-                const d = try checkpoint.describe(sh, key);
+-                if (d.rank != 2 or d.dtype != .bf16) return error.UnexpectedTensor;
+-                break :blk .{ d.shape[0], d.shape[1] };
++                const e = try checkpoint.describe(sh, key);
++                if (e.rank != 2 or e.dtype != dtype) return error.UnexpectedTensor;
++                break :blk .{ e.shape[0], e.shape[1] };
+             },
+         };
+-        const ptr = try L.upload(try std.fmt.bufPrint(&nb, "{s}.dense", .{prefix}), try L.entry(key));
+-        return .{ .words = 0, .suh = 0, .svh = 0, .k = @intCast(nk[1]), .n = @intCast(nk[0]), .k2 = 0, .dense = ptr };
++        return .{ .words = 0, .suh = 0, .svh = 0, .k = @intCast(nk[1]), .n = @intCast(nk[0]), .k2 = 0, .fp16 = dtype == .f16 };
++    }
++
++    fn dense(L: *Loader, dtype: rank_cache.DType, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !Linear {
++        var kb: [256]u8 = undefined;
++        const key = try plan.partKey(&kb, prefix, cols, rows, "dense");
++        return L.uploadDense(prefix, key, try L.denseLayout(key, dtype));
++    }
++
++    fn uploadDense(L: *Loader, prefix: []const u8, key: []const u8, layout: Linear) !Linear {
++        var nb: [256]u8 = undefined;
++        var result = layout;
++        result.dense = try L.upload(try std.fmt.bufPrint(&nb, "{s}.dense", .{prefix}), try L.entry(key));
++        return result;
+     }
+ 
+     /// A trellis entry's [kt, nt, w16].
+@@ -505,7 +523,7 @@ const Loader = struct {
+             const wp = try std.fmt.bufPrint(&nb, "{s}.attn.wo_b", .{p});
+             var kb: [256]u8 = undefined;
+             lay.wo_b = if (L.has(try plan.partKey(&kb, wp, s.woBCols(c), s.range(gl * c.o_lora), "dense")))
+-                try L.dense(wp, s.woBCols(c), s.range(gl * c.o_lora))
++                try L.dense(.bf16, wp, s.woBCols(c), s.range(gl * c.o_lora))
+             else
+                 try L.linear(wp, s.woBCols(c), s.range(gl * c.o_lora));
+             // an edit applies to the EXL3 weights it was made from, never to a dense pack's
+@@ -518,9 +536,9 @@ const Loader = struct {
+             lay.wo_b.plan_n = @intCast(c.hidden);
+         }
+         if (c.kv_sources.has(i)) {
+-            lay.comp_wkv = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wkv", .{p}), null, null);
++            lay.comp_wkv = try L.projection(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wkv", .{p}), null, null, c.hidden, c.head_dim);
+             lay.comp_norm = try L.plain(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.norm.weight", .{p}), null);
+-            if (c.ratios[i] > 1) lay.comp_wgate = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wgate", .{p}), null, null);
++            if (c.ratios[i] > 1) lay.comp_wgate = try L.projection(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wgate", .{p}), null, null, c.hidden, c.head_dim);
+         }
+         if (c.index_sources.has(i)) {
+             lay.idx_wq_b = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.wq_b", .{p}), null, null);
+@@ -536,7 +554,7 @@ const Loader = struct {
+             }
+             lay.idx_proj_h = try L.upload(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.weights_proj_h", .{p}), L.aux.items);
+             if (c.kv_sources.has(i)) {
+-                lay.idx_wk = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.wk", .{p}), null, null);
++                lay.idx_wk = try L.projection(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.wk", .{p}), null, null, c.head_dim, c.index_head_dim);
+                 lay.idx_k_norm = try L.plain(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.k_norm.weight", .{p}), null);
+             }
+         }
+@@ -557,14 +575,14 @@ const Loader = struct {
+                 .w1 = try L.linear(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w1", .{p}), xp.gu, null),
+                 .w3 = try L.linear(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w3", .{p}), xp.gu, null),
+                 .w2 = if (dense_w2)
+-                    try L.dense(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half)
++                    try L.dense(.bf16, try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half)
+                 else
+                     try L.linear(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half),
+                 .edit = w2_edit,
+             };
+         }
+         if (c.engram_layers.has(i)) {
+-            lay.engram_wkv = try L.linear(try std.fmt.bufPrint(&nb, "{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)));
++            lay.engram_wkv = try L.projection(try std.fmt.bufPrint(&nb, "{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)), s.engramRows(c), if (s.engramCols(c)) |r| r[1] - r[0] else (c.hc + 1) * c.hidden);
+             if (s.pair != null) lay.engram_wkv.?.plan_n = @intCast((c.hc + 1) * c.hidden);
+             var kb: [256]u8 = undefined;
+             const q = try L.gpa.dupe(u8, try L.entry(try plan.plainKey(&kb, try std.fmt.bufPrint(&nb, "{s}.engram.q_weight", .{p}), .f32)));
+@@ -648,6 +666,8 @@ test "rank cache span: entries read whole come back byte for byte, the rest one
+         .{ .key = "middle", .dtype = "uint8", .shape = &.{70001}, .fill = 3 },
+         .{ .key = "last", .dtype = "uint8", .shape = &.{4096}, .fill = 4 },
+         .{ .key = "after", .dtype = "uint8", .shape = &.{9000}, .fill = 5 },
++        .{ .key = "mia", .dtype = "float16", .shape = &.{ 2, 4 }, .fill = 6 },
++        .{ .key = "legacy", .dtype = "bfloat16", .shape = &.{ 2, 4 }, .fill = 7 },
+     });
+     var ix = try rank_cache.open(std.testing.allocator, io, tmp.dir, name);
+     defer ix.deinit();
+@@ -656,6 +676,11 @@ test "rank cache span: entries read whole come back byte for byte, the rest one
+     var L: Loader = .{ .gpa = std.testing.allocator, .d = undefined, .src = .{ .cache = .{ .file = file, .index = &ix, .io = io } }, .w = undefined };
+     defer L.deinit();
+ 
++    const mia = try L.denseLayout("mia", .f16);
++    try std.testing.expect(mia.fp16 and mia.k == 4 and mia.n == 2 and mia.k2 == 0);
++    try std.testing.expect(!(try L.denseLayout("legacy", .bf16)).fp16);
++    try std.testing.expectError(error.UnexpectedTensor, L.denseLayout("legacy", .f16));
++    try std.testing.expectError(error.UnexpectedTensor, L.denseLayout("first", .f16));
+     const first = ix.get("first").?;
+     const last = ix.get("last").?;
+     L.beginSpan(first.offset, last.offset + last.bytes);
+diff --git a/zig/src/families/dsv41/tail_step.zig b/zig/src/families/dsv41/tail_step.zig
+new file mode 100644
+index 0000000..55da910
+--- /dev/null
++++ b/zig/src/families/dsv41/tail_step.zig
+@@ -0,0 +1,40 @@
++const std = @import("std");
++pub fn end(replay: usize, stride: usize) usize {
++    return replay / stride * stride;
++}
++pub fn rows(start: usize, len: usize, last: usize) usize {
++    const stop = if (start < last) last else len;
++    return @min(2048 - start % 2048, stop - start);
++}
++test "last checkpoint before 128-row replay; keep full interior chunks" {
++    try std.testing.expectEqual(@as(usize, 30720), end(32535 - 128, 2048));
++    try std.testing.expectEqual(@as(usize, 31744), end(32535 - 128, 1024));
++    try std.testing.expectEqual(@as(usize, 32256), end(32535 - 128, 512));
++    try std.testing.expectEqual(@as(usize, 0), end(511, 512));
++    try std.testing.expectEqual(@as(usize, 2048), rows(0, 32535, 32256));
++    try std.testing.expectEqual(@as(usize, 1536), rows(30720, 32535, 32256));
++    try std.testing.expectEqual(@as(usize, 279), rows(32256, 32535, 32256));
++    try std.testing.expectEqual(@as(usize, 512), rows(32256, 33047, 32768));
++}
++pub fn parse(opt: []const u8) usize {
++    if (std.mem.eql(u8, opt, "256")) return 256;
++    if (std.mem.eql(u8, opt, "512")) return 512;
++    if (std.mem.eql(u8, opt, "1024")) return 1024;
++    return 2048;
++}
++test "256-token tail opt-in with unchanged default and replay" {
++    try std.testing.expectEqual(@as(usize, 256), parse("256"));
++    try std.testing.expectEqual(@as(usize, 2048), parse("255"));
++    try std.testing.expectEqual(@as(usize, 512), parse("512"));
++    for (128..8193) |len| {
++        const last = end(len - 128, parse("256"));
++        try std.testing.expect(len - last >= 128 and len - last < 384);
++        var pos: usize = 0;
++        while (pos < last) {
++            const n = rows(pos, len, last);
++            try std.testing.expect(n > 0 and n <= 2048 and n % 256 == 0);
++            pos += n;
++        }
++        try std.testing.expectEqual(last, pos);
++    }
++}
