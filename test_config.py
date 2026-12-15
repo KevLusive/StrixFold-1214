@@ -1,0 +1,29 @@
+"""Run from this repository: python3 -m unittest -v test_config."""
+import subprocess
+import unittest
+from make_config import render
+
+
+class Profiles(unittest.TestCase):
+    def test_profile_pairs(self):
+        for name, expected in [('baseline', '0000'), ('conservative', '0111'), ('combined', '1111')]:
+            with self.subTest(profile=name):
+                result = subprocess.run(['python3', 'make_config.py', '--help'], capture_output=True, text=True, check=True)
+                self.assertIn(name, result.stdout)
+                template = '\n'.join(k + '=' for k in (
+                    'MASTER_IP TP_STRIPE DEPLOY_DIR BUNDLE BUNDLE_SHA256 ENGRAM_DIR DS_KIT RUN_ROOT VERIFY_REPORT '
+                    'SERVE_HOST SERVE_PORT BENCH CONTEXT POOL STREAMS PARALLEL PROMPT_CACHE_GIB DRAFTS '
+                    'DRAFT_BYPASS_AT FILL_CUT_IN L2_PREFETCH COLL_STRIPE_MIB MODALITIES IMAGE_ROWS_CACHE_MIB '
+                    'VISION_DIR VISION_BIAS_SHA256 MAX_IMAGE_TOKENS PEAK_GIB WRAP0 WRAP1').split())
+                config = render(template, 'f'*40, 'a'*64, 'b'*64, '192.0.2.1', '198.51.100.1', profile=name)
+                subprocess.run(['bash', '-n'], input=config, text=True, check=True)
+                self.assertIn('SERVE_HOST=127.0.0.1', config)
+                self.assertIn('VERIFY_REPORT=1', config)
+                for line in config.splitlines():
+                    if line.startswith('WRAP'):
+                        for key, bit in zip(('EXL3_PF_K5', 'ROW_SPLIT', 'ENG_STRIPE', 'FP16_PEER'), expected):
+                            self.assertIn('TF_DS_' + key + '=' + bit + ' ', line)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -8,7 +8,13 @@ import re
 from pathlib import Path
 
 
-def render(template, commit, manifest, bias, primary, secondary):
+PROFILES = {'baseline': (0, 0, 0, 0), 'conservative': (0, 1, 1, 1), 'combined': (1, 1, 1, 1)}
+
+
+def render(template, commit, manifest, bias, primary, secondary, profile='conservative'):
+    k5, row, stripe, peer = PROFILES[profile]
+    flags = (f'TF_DS_EXL3_PF_K5={k5} TF_DS_ROW_SPLIT={row} '
+             f'TF_DS_ENG_STRIPE={stripe} TF_DS_FP16_PEER={peer}')
     if not re.fullmatch('[a-f0-9]{40}', commit):
         raise ValueError('Expected full build commit')
     if not all(re.fullmatch('[a-f0-9]{64}', s) for s in (manifest, bias)):
@@ -28,8 +34,8 @@ def render(template, commit, manifest, bias, primary, secondary):
                     MODALITIES='text_image', IMAGE_ROWS_CACHE_MIB=64,
                     VISION_DIR="'$BUNDLE/tower'", VISION_BIAS_SHA256=bias,
                     MAX_IMAGE_TOKENS=4096, PEAK_GIB=107,
-                    WRAP0="'/usr/bin/env LOCAL_SF_TAIL=256 TF_COLL_CHUNK_MIB=1 TF_COLL_PIPE_MIB=8'",
-                    WRAP1="'/usr/bin/env TF_COLL_CHUNK_MIB=1 TF_COLL_PIPE_MIB=8'")
+                    WRAP0=f"'/usr/bin/env {flags} LOCAL_SF_TAIL=256 TF_COLL_CHUNK_MIB=1 TF_COLL_PIPE_MIB=8'",
+                    WRAP1=f"'/usr/bin/env {flags} TF_COLL_CHUNK_MIB=1 TF_COLL_PIPE_MIB=8'")
     for key, value in settings.items():
         template, count = re.subn(rf'^#?{key}=.*$', f'{key}={value}', template, flags=re.M)
         if count != 1:
@@ -42,6 +48,8 @@ def main():
     ap.add_argument('commit', help='full local build commit')
     ap.add_argument('primary', help='node0 first USB4 IPv4 address')
     ap.add_argument('secondary', help='node0 second USB4 IPv4 address')
+    ap.add_argument('--profile', choices=tuple(PROFILES), default='conservative',
+                    help='Default: conservative. Combined changes floating-point results.')
     args = ap.parse_args()
     root = Path.home() / 'models/sf1214/prepared'
     manifest = (root / 'inputs_manifest.json').read_bytes()
@@ -52,7 +60,7 @@ def main():
     if bias != '258d2a204b9ab241b0b58f79a4fbcf91d83f0e4dabdc7ed8ac85b4c10e558274':
         raise ValueError('Vision routing bias does not match the tested 1214 core')
     template = Path('tools/dsv41-hip/serve.conf').read_text()
-    print(render(template, args.commit, hashlib.sha256(manifest).hexdigest(), bias, args.primary, args.secondary), end='')
+    print(render(template, args.commit, hashlib.sha256(manifest).hexdigest(), bias, args.primary, args.secondary, args.profile), end='')
 
 
 if __name__ == '__main__':

@@ -2,7 +2,7 @@
 
 An unofficial patch set for [Shoestring-dev/StrixFold](https://github.com/Shoestring-dev/StrixFold/tree/89dd6b715f69d6d56035bcca03f87a040d91db54). Tested with two Ryzen AI MAX+ 395 systems, each with 128 GB unified memory and Radeon 8060S (gfx1151), linked by two USB4 cables. No NVIDIA hardware used.
 
-**Status: experimental, not a turnkey installer.** This is the source patch from the first successful 1214 trial, not an optimized half-bit prefill release. There are no weights, machine configs or prebuilt binaries here.
+**[Combined GPU results and profile selection](PERFORMANCE.md)** — median effective 32K prefill rose from 1,458 to 1,616.5 tokens/s on the same 1214 build. All 17 paired reply hashes matched, but the optimized 2.5-bit path changed internal prediction scores. Eight-way aggregate throughput was 1.1% lower. This is an experimental source patch, not a turnkey installer. No weights, machine configs or binaries are included.
 
 **[Start here: step-by-step two-machine reproduction guide](REPRODUCE.md)** — prerequisites, pinned downloads, build, full cache verification, vision setup, [config generator](make_config.py), launch, smoke test and rollback. Follow the guide **instead of** the manual developer examples below; you only need to build the caches once.
 
@@ -12,7 +12,8 @@ An unofficial patch set for [Shoestring-dev/StrixFold](https://github.com/Shoest
 
 - The rank planner and loader recognize 13 FP16 projections, widen BF16 Engram values and map the two renamed DSpark Markov weights.
 - HIP dense execution supports the FP16 compressor, index-key and Engram paths. Rebuild the HIP kernel kit together with the binaries: the old kit does not understand the new flags.
-- For 2.5-bit experts (layers 18–25), use grouped kernels instead of requesting missing integer-only prefill kernels. No rounding of the quantization width.
+- For 2.5-bit experts (layers 18–25), choose the grouped fallback or opt into native half-bit prefill with `--profile combined`. No rounding of the quantization width.
+- Parallel FP16 row processing, striped Engram projections and peer input exchange are available together as `--profile conservative`. Rebuild the full kit and both workers from a clean pinned checkout when upgrading.
 - Optional `LOCAL_SF_TAIL=256` for finer prompt-cache checkpoints on the server rank.
 
 ## First trial

@@ -31,7 +31,7 @@ T=$S/tools/dsv41-hip
 cp "$P/inputs/source_lock.json" "$T/"
 cp "$P"/inputs/assets/*_1214.json "$T/assets/"
 # deploy_rank0.sh archives the local commit, NOT the working tree.
-git add -f tools/dsv41-hip/assets/{checkpoint,original}_1214.json zig/src/families/dsv41/tail_step.zig
+git add -f tools/dsv41-hip/test_pf_decode.py tools/dsv41-hip/assets/{checkpoint,original}_1214.json zig/src/families/dsv41/tail_step.zig
 git add -u
 git -c user.name='Local builder' -c user.email=builder@example.invalid commit -m 'Apply 1214 and pin both snapshots'
 C=$(git rev-parse HEAD)
@@ -112,6 +112,8 @@ verify_rank 1 "$B"
 Both reports must say `pass`. If a host is using a container, run verification in that same container so `hostname` matches. Do not disable `VERIFY_REPORT` or ignore missing kernels.
 
 ## 5. Configure and run a private trial
+
+Use a fresh checkout of the pinned upstream revision for this patch, not a tree with an earlier patch applied. Rebuild **both** binaries and the matching GPU kit. The generator defaults to `conservative`: parallel narrow FP16 projections, striped Engram processing and peer input exchange. To run the four-way performance profile, add `--profile combined` to the generator command below, before `>`. This also uses the native 2.5-bit expert kernels, which can change prediction scores. Use `--profile baseline` for the original execution paths. See [benchmark notes](PERFORMANCE.md). Always regenerate one config and copy it to both nodes. Stop a running trial before changing its configuration.
 
 Type the **two addresses of node0**, not the addresses of node1. The config generator reads your manifest and the tested vision bias hash. It sets eight slots, adaptive DSpark, 4 GiB cache, GPU prefetch, 256-token tail checkpoints and 1 MiB transfers. Use an idle pair. Stop other GPU services and pause their watchdogs using your own runbook first. Do not start two models on these GPUs.
 
