@@ -43,7 +43,7 @@ index ffb2da9..3a252cd 100644
          shape = source["shape"]
 diff --git a/tools/dsv41-hip/test_pf_decode.py b/tools/dsv41-hip/test_pf_decode.py
 new file mode 100644
-index 0000000..2b7daeb
+index 0000000..87c6895
 --- /dev/null
 +++ b/tools/dsv41-hip/test_pf_decode.py
 @@ -0,0 +1,80 @@
@@ -99,7 +99,7 @@ index 0000000..2b7daeb
 +        alignas(16) BSlot lds={}, reg={};
 +        for(int l=0;l<32;l++){
 +            Raw2<K2> a; a.load(data,l); a.stage(stage,l);
-+            if constexpr(K2<=10){LaneRaw<K2> d(l); RawReg<K2> b; b.load(data,d); b.decode_store(d,reg);}
++            if constexpr(K2<=10){LaneRaw<K2> d(l); RawReg<K2, K2 == 6> b; static_assert(sizeof(b)==(K2==6?4:6)*sizeof(uint32_t)); b.load(data,d); b.decode_store(d,reg);}
 +        }
 +        for(int l=0;l<32;l++){
 +            LaneDec<K2> d(l); Words<K2> w; w.read(stage,d); w.decode_store(d,lds,l);
@@ -279,7 +279,7 @@ index 081250b..5b3137b 100644
 +}
 \ No newline at end of file
 diff --git a/zig/kernels/hip/dsv41/exl3_pf.hip b/zig/kernels/hip/dsv41/exl3_pf.hip
-index 1358659..7ca4ee9 100644
+index 1358659..fb5ca4b 100644
 --- a/zig/kernels/hip/dsv41/exl3_pf.hip
 +++ b/zig/kernels/hip/dsv41/exl3_pf.hip
 @@ -10,7 +10,7 @@
@@ -534,16 +534,23 @@ index 1358659..7ca4ee9 100644
          if (b == 0) b = TB;
          const int j = (b - 1) >> 5;
          sh = 32 - (b - 32 * j);
-@@ -540,22 +542,22 @@ struct LaneRaw
+@@ -539,40 +541,44 @@ struct LaneRaw
+     }
  };
  
- // Two adjacent tiles' 3 words a lane, in registers
+-// Two adjacent tiles' 3 words a lane, in registers
 -template <int K>
-+template <int K2>
++// Two adjacent tiles in registers. GU64 at 3 bits starts at bit (24*lane-13) mod 32
++// = 19, 11, 3 or 27. Eight states need only 16 + 7*3 = 37 bits, so even
++// the latest ends at bit 63. Zero-fill the unused suffix instead of loading word 3.
++template <int K2, bool TwoWords = false>
  struct RawReg
  {
-     uint32_t v[2][3];
+-    uint32_t v[2][3];
 -    __device__ __forceinline__ void load(const AS1 uint32_t* p, const LaneRaw<K>& lr)
++    static_assert(!TwoWords || K2 == 6, "two-word windows require 3-bit weights");
++    static constexpr int WordsPerTile = TwoWords ? 2 : 3;
++    uint32_t v[2][WordsPerTile];
 +    __device__ __forceinline__ void load(const AS1 uint32_t* p, const LaneRaw<K2>& lr)
      {
 -        constexpr int TW = 8 * K;
@@ -551,7 +558,8 @@ index 1358659..7ca4ee9 100644
          #pragma unroll
          for (int t = 0; t < 2; ++t)
              #pragma unroll
-             for (int i = 0; i < 3; ++i) v[t][i] = __builtin_nontemporal_load(p + t * TW + lr.w[i]);
+-            for (int i = 0; i < 3; ++i) v[t][i] = __builtin_nontemporal_load(p + t * TW + lr.w[i]);
++            for (int i = 0; i < WordsPerTile; ++i) v[t][i] = __builtin_nontemporal_load(p + t * TW + lr.w[i]);
      }
      // decode both tiles into the wave's B slot
 -    __device__ __forceinline__ void decode_store(const LaneRaw<K>& lr, BSlot& bd) const
@@ -562,7 +570,9 @@ index 1358659..7ca4ee9 100644
          #pragma unroll
          for (int t = 0; t < 2; ++t)
          {
-@@ -564,15 +566,15 @@ struct RawReg
+             const uint32_t lo = __builtin_amdgcn_alignbit(v[t][0], v[t][1], lr.sh);
+-            const uint32_t hi = __builtin_amdgcn_alignbit(v[t][1], v[t][2], lr.sh);
++            const uint32_t hi = __builtin_amdgcn_alignbit(v[t][1], TwoWords ? 0u : v[t][2], lr.sh);
              uint32_t r[4];
              r[0] = lo;
              #pragma unroll
@@ -581,7 +591,7 @@ index 1358659..7ca4ee9 100644
  __device__ __forceinline__ void kloop3(const AS1 uint32_t* wbase, size_t kstride, int KT, const AS1 _Float16* abase, const AS1 _Float16* abase1, int ald, int n,
                                         _Float16* as, int aproj, BSlot& bd, f32x8 (&acc)[2][NM / 16], int tid)
  {
-@@ -581,10 +583,10 @@ __device__ __forceinline__ void kloop3(const AS1 uint32_t* wbase, size_t kstride
+@@ -581,10 +587,10 @@ __device__ __forceinline__ void kloop3(const AS1 uint32_t* wbase, size_t kstride
      static_assert(KC == 2 || KC == 4, "the 4-k-tile unrolled loop needs KC to divide 4");
      static_assert(RB <= 4, "kloop3: up to 4 row blocks");
      const int lane = tid & 31, col = lane & 15;
@@ -590,11 +600,11 @@ index 1358659..7ca4ee9 100644
      const int NCH = KT / KC;
      constexpr size_t BUF = (size_t) NP * NMAX * AW;
 -    RawReg<K> R[4];
-+    RawReg<K2> R[4];
++    RawReg<K2, K2 == 6> R[4];
      AChunk<NP, NM, (RB * 16 < NM ? RB * 16 : NM)> A;
      #pragma unroll
      for (int v = 0; v < 4; ++v) R[v].load(wbase + (size_t) v * kstride, lr);
-@@ -623,17 +625,17 @@ __device__ __forceinline__ void kloop3(const AS1 uint32_t* wbase, size_t kstride
+@@ -623,17 +629,17 @@ __device__ __forceinline__ void kloop3(const AS1 uint32_t* wbase, size_t kstride
      }
  }
  
@@ -615,7 +625,7 @@ index 1358659..7ca4ee9 100644
      #pragma unroll
      for (int v = 0; v < 4; ++v) R[v].load(wbase + (size_t) v * kstride, lr);
      f16x16 af[D + 1][RB];
-@@ -669,14 +671,14 @@ __device__ __forceinline__ void kloop_g3(const AS1 uint32_t* wbase, size_t kstri
+@@ -669,14 +675,14 @@ __device__ __forceinline__ void kloop_g3(const AS1 uint32_t* wbase, size_t kstri
  // 2(w&3), 2(w&3)+1 of the strip for every row of the job. Epilogue per row block: H128 * svh on
  // gate and up, DeepSeek SwiGLU with clamps, routing weight (table form only), down's suh, down's
  // input H128 -> act.
@@ -633,7 +643,7 @@ index 1358659..7ca4ee9 100644
      __shared__ int s_asg[NMAX];
      float (*cz)[16][CZW] = reinterpret_cast<float (*)[16][CZW]>(smem);   // [proj][row][col]
  
-@@ -685,7 +687,7 @@ __device__ void gu_body(const MoeView& a)
+@@ -685,7 +691,7 @@ __device__ void gu_body(const MoeView& a)
      const int job = (int) blockIdx.x / strips, strip = (int) blockIdx.x % strips;
      const Job jb = load_job(a, job);
      if (jb.n == 0) return;
@@ -642,7 +652,7 @@ index 1358659..7ca4ee9 100644
      const int n = jb.n, RB = (n + 15) >> 4;
      const Ex ep = expert(a, jb.e);
      if (tid < NMAX) s_asg[tid] = tid < n ? gp<const int>(a.order)[jb.first + tid] : -1;
-@@ -700,20 +702,20 @@ __device__ void gu_body(const MoeView& a)
+@@ -700,20 +706,20 @@ __device__ void gu_body(const MoeView& a)
      for (int t = 0; t < 2; ++t)
          #pragma unroll
          for (int rb = 0; rb < RBM; ++rb) acc[t][rb] = (f32x8) {0, 0, 0, 0, 0, 0, 0, 0};
@@ -670,7 +680,7 @@ index 1358659..7ca4ee9 100644
      if constexpr (PF_GA_GU) lds_barrier();   // the epilogue's first LDS writes follow every wave's s_asg read
  
      // Epilogue, one row block at a time through LDS (aliases the A buffers; kloop ends on a barrier)
-@@ -762,15 +764,15 @@ __device__ void gu_body(const MoeView& a)
+@@ -762,15 +768,15 @@ __device__ void gu_body(const MoeView& a)
  // Down: block = (job, pair of 128-column strips of H). Wave w owns column tiles 2w, 2w+1 of the
  // pair (strip pair*2 + w/4). A = act rows of the job (sorted positions). Epilogue: H128 * svh into
  // ypart[assignment] (fp32).
@@ -689,7 +699,7 @@ index 1358659..7ca4ee9 100644
      __shared__ int s_asg[NMAX];
      float (*cz)[2][CZW] = reinterpret_cast<float (*)[2][CZW]>(smem);   // [row][strip][col]
  
-@@ -779,7 +781,7 @@ __device__ void down_body(const MoeView& a)
+@@ -779,7 +785,7 @@ __device__ void down_body(const MoeView& a)
      const int job = (int) blockIdx.x / pairs, sp = (int) blockIdx.x % pairs;
      const Job jb = load_job(a, job);
      if (jb.n == 0) return;
@@ -698,7 +708,7 @@ index 1358659..7ca4ee9 100644
      const int n = jb.n, RB = (n + 15) >> 4;
      const Ex ep = expert(a, jb.e);
      if (tid < NMAX) s_asg[tid] = tid < n ? gp<const int>(a.order)[jb.first + tid] : -1;
-@@ -792,20 +794,20 @@ __device__ void down_body(const MoeView& a)
+@@ -792,20 +798,20 @@ __device__ void down_body(const MoeView& a)
      for (int t = 0; t < 2; ++t)
          #pragma unroll
          for (int rb = 0; rb < RBM; ++rb) acc[t][rb] = (f32x8) {0, 0, 0, 0, 0, 0, 0, 0};
@@ -726,7 +736,7 @@ index 1358659..7ca4ee9 100644
      if constexpr (GA) lds_barrier();
  
      const AS1 _Float16* dsv = gp<const _Float16>(ep.dv) + sp * 256;
-@@ -984,13 +986,14 @@ extern "C" __global__ __launch_bounds__(1024) void tf_ds_exl3_pf_experts_count(t
+@@ -984,13 +990,14 @@ extern "C" __global__ __launch_bounds__(1024) void tf_ds_exl3_pf_experts_count(t
  extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_place(tf_ds_exl3_pf_args a) { pfmoe::place_body(view_of(a), (int) a.nmax); }
  extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_rot(tf_ds_exl3_pf_args a) { pfmoe::rot_body(view_of(a)); }
  extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_combine(tf_ds_exl3_pf_args a) { pfmoe::combine_body(view_of(a)); }
