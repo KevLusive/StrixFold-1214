@@ -6,6 +6,7 @@ An unofficial patch set for [Shoestring-dev/StrixFold](https://github.com/Shoest
 
 - **2 × Minisforum MS-S1 Max** mini PCs running Linux
 - **Per PC:** AMD Ryzen AI MAX+ 395, Radeon 8060S (gfx1151), 128 GB unified memory and a 2 TB PCIe Gen4 x4 NVMe SSD
+- **System mode:** Minisforum Performance Mode on both PCs (separate from the Linux power profile)
 - **Interconnect:** two USB4 cables between the PCs, with a separate TCP/IP subnet on each link
 
 ## K6 update

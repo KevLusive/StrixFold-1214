@@ -1,6 +1,6 @@
 # DeepSeek V4.1 Flash 1214: combined GPU trial
 
-Two Minisforum MS-S1 Max PCs running Linux, directly connected by two USB4 cables. Each has a Ryzen AI MAX+ 395, Radeon 8060S (gfx1151), 128 GB unified memory and a 2 TB PCIe Gen4 x4 NVMe SSD. The original comparison below predates K6. Both arms used the same 1214 weights, HIP kit and executable, vision enabled, adaptive DSpark, 8 slots, a shared 1,048,576-position pool, 4 GiB prompt cache, 256-token tail checkpoints and GPU prefetch. This is **1214 vs 1214**, not a 1017 comparison.
+Two Minisforum MS-S1 Max PCs running Linux, directly connected by two USB4 cables. Each has a Ryzen AI MAX+ 395, Radeon 8060S (gfx1151), 128 GB unified memory and a 2 TB PCIe Gen4 x4 NVMe SSD. Both PCs use Minisforum **Performance Mode**. This is a system setting, not the Linux power profile. The original comparison below predates K6. Both arms used the same 1214 weights, HIP kit and executable, vision enabled, adaptive DSpark, 8 slots, a shared 1,048,576-position pool, 4 GiB prompt cache, 256-token tail checkpoints and GPU prefetch. This is **1214 vs 1214**, not a 1017 comparison.
 
 | Measurement | Four switches off | Four switches on |
 |---|---:|---:|
