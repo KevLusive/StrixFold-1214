@@ -1,6 +1,6 @@
 # DeepSeek V4.1 Flash 1214: combined GPU trial
 
-Two 128 GB Ryzen AI MAX+ 395 machines (Radeon 8060S, gfx1151), Linux, two USB4 TCP links. Both arms used the same 1214 weights, HIP kit and executable, vision enabled, adaptive DSpark, 8 slots, a shared 1,048,576-position pool, 4 GiB prompt cache, 256-token tail checkpoints and GPU prefetch. This is **1214 vs 1214**, not a 1017 comparison.
+Two Minisforum MS-S1 Max PCs running Linux, directly connected by two USB4 cables. Each has a Ryzen AI MAX+ 395, Radeon 8060S (gfx1151), 128 GB unified memory and a 2 TB PCIe Gen4 x4 NVMe SSD. The original comparison below predates K6. Both arms used the same 1214 weights, HIP kit and executable, vision enabled, adaptive DSpark, 8 slots, a shared 1,048,576-position pool, 4 GiB prompt cache, 256-token tail checkpoints and GPU prefetch. This is **1214 vs 1214**, not a 1017 comparison.
 
 | Measurement | Four switches off | Four switches on |
 |---|---:|---:|
@@ -25,12 +25,44 @@ Use `make_config.py --profile NAME` as described in [REPRODUCE.md](REPRODUCE.md)
 |---|---:|---:|---:|---:|
 | `baseline` | 0 | 0 | 0 | 0 |
 | `conservative` (generator default) | 0 | 1 | 1 | 1 |
-| `combined` (deployed on the original pair) | 1 | 1 | 1 | 1 |
+| `combined` | 1 | 1 | 1 | 1 |
+| `calibrated` (fixed DSpark timings, original pair) | 1 | 1 | 1 | 1 |
 
 - `TF_DS_EXL3_PF_K5`: native 2.5-bit prefill for eligible experts. Leave off for the original grouped arithmetic.
 - `TF_DS_ROW_SPLIT`: distribute independent eight-row FP16 passes across workgroups.
 - `TF_DS_ENG_STRIPE`: schedule neighboring workgroups over the same weight tile for the large Engram projections.
 - `TF_DS_FP16_PEER`: keep 75 MiB of peer weights for each of two layers per machine, plus a 6 MiB staging buffer. During split prefill exchange the smaller inputs instead of large FP32 intermediate results. Check both worker logs for `FP16 peer layer 1:` and `FP16 peer layer 14:`.
+
+## K6 and calibrated DSpark
+
+**K6 is a build change, not a fifth switch.** The 3-bit (`K2=6`) GU64 prefill kernel now reads two 32-bit words per tile per lane instead of three. The window fits in 64 bits. This does not change the 2.5-bit opt-in above. Run `python3 tools/dsv41-hip/test_pf_decode.py` from the patched upstream checkout with Python and g++ to check the packed states against the reference decoder.
+
+We tested four configurations in this order. Each row shows the median of three uncached 32,534-token prompts and one concurrent burst per client count (96 output tokens per request). All four prefill switches were on. The older build is the one published at [a6aa451](https://github.com/KevLusive/StrixFold-1214/tree/a6aa451), not the current `baseline` profile.
+
+| Build and timing | Effective prefill (tokens/s) | First text (s) | 2 clients (tokens/s) | 4 clients | 8 clients |
+|---|---:|---:|---:|---:|---:|
+| K6, calibrated | 1625.3 | 20.017 | 68.05 | 85.97 | 125.75 |
+| Earlier, calibrated | 1585.8 | 20.517 | 67.99 | 85.32 | 125.28 |
+| Earlier, upstream timing | 1601.7 | 20.312 | 57.51 | 85.42 | 125.25 |
+| K6, upstream timing | 1607.7 | 20.236 | 59.79 | 85.60 | 125.32 |
+
+Averaging the two medians per build, K6 improved effective prefill by **1.43%**. All four runs had the same set of 25 prompt-logit hashes and all 56 concurrent requests passed. The larger two-client difference tracks the timing setting, not the kernel alone. Each combination ran once; retest on your own hardware.
+
+`calibrated` fixes the DSpark cost table rather than learning timings during the run. Widths 1–6 were fitted on this pair, with draft time included. It does not force a constant draft width. To return to upstream timing, regenerate both configs with `combined` and restart the trial.
+
+### Follow-up decode comparison
+
+We kept K6 with calibrated timings. A small-window expert and linear kernel prototype reduced isolated GPU times but lost on single chats in both run orders. These are four untraced passes (K6, prototype, prototype, K6), with a restart between the first two after a candidate startup failure. Single-chat rates are pooled medians for six prose and two code prompts, each run forward and backward per pass at 192 output tokens. Concurrent rates are mean end-to-end aggregate throughput over two bursts per build. DSpark bypassed drafting at eight clients.
+
+| Tokens/s | K6 calibrated | Rejected prototype |
+|---|---:|---:|
+| Prose | 42.07 | 41.51 |
+| Code | 82.52 | 82.13 |
+| 2 clients | 68.41 | 67.80 |
+| 4 clients | 86.63 | 86.72 |
+| 8 clients | 124.68 | 125.59 |
+
+All 32 paired single-chat replies and 42 paired prompt-logit hashes matched. All 56 concurrent requests passed. Both builds passed streaming, tool calling, six vision checks and a 32K retrieval test. Separate profiling runs failed to complete, so the cause of the slowdown remains open. Neither the prototype nor the experimental history-based scheduler ships in this patch.
 
 ## Deployment checks
 

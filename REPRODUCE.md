@@ -1,8 +1,8 @@
 # Reproduce the two-box 1214 experiment
 
-This is an experimental **two-machine Linux build**, not a one-click installer. The tested setup used two 128 GB Strix Halo systems (gfx1151), two USB4 network links and a local HTTP server. No RDMA driver or custom firmware is needed for this TCP path. Use dedicated machines or an isolated maintenance window. Keep existing services and their model directories intact.
+This is an experimental **two-machine Linux build**, not a one-click installer. The tested setup used two Minisforum MS-S1 Max PCs (128 GB unified memory and a 2 TB PCIe Gen4 x4 NVMe SSD in each), two direct USB4 cables and a local HTTP server. No RDMA driver or custom firmware is needed for this TCP path. Use dedicated machines or an isolated maintenance window. Keep existing services and their model directories intact.
 
-**What was checked:** the published patch applies to the pinned tree and reproduces all 16 modified files hashed in the combined deployment manifest. The CPU asset-only step generated matching token IDs and verified 1,048,576-row RoPE tables. The config renderer was checked against the upstream shell loader. The original GPU trial used separately staged files and longer RoPE tables. The entire fresh-install sequence below has not been rerun on two blank systems.
+**What was checked:** the published patch applies to the pinned tree and reproduces all 16 modified files hashed in the K6 deployment manifest. The CPU asset-only step generated matching token IDs and verified 1,048,576-row RoPE tables. The config renderer was checked against the upstream shell loader. The original GPU trial used separately staged files and longer RoPE tables. The entire fresh-install sequence below has not been rerun on two blank systems.
 
 ## 1. Before downloading anything
 
@@ -113,7 +113,7 @@ Both reports must say `pass`. If a host is using a container, run verification i
 
 ## 5. Configure and run a private trial
 
-Use a fresh checkout of the pinned upstream revision for this patch, not a tree with an earlier patch applied. Rebuild **both** binaries and the matching GPU kit. The generator defaults to `conservative`: parallel narrow FP16 projections, striped Engram processing and peer input exchange. To match the four optimization settings deployed on the original pair, change `PROFILE=conservative` to `PROFILE=combined` below. This also uses the native 2.5-bit expert kernels, which can change prediction scores. Use `--profile baseline` for the original execution paths. See [benchmark notes](PERFORMANCE.md). Always regenerate one config and copy it to both nodes. Stop a running trial before changing its configuration.
+Use a fresh checkout of the pinned upstream revision for this patch, not a tree with an earlier patch applied. Rebuild **both** binaries and the matching GPU kit. The generator defaults to `conservative`: parallel narrow FP16 projections, striped Engram processing and peer input exchange. To match the four optimization settings deployed on the original pair, change `PROFILE=conservative` to `PROFILE=combined` below. This also uses the native 2.5-bit expert kernels, which can change prediction scores. Set `PROFILE=calibrated` to add the original pair’s fixed DSpark timings. Use `PROFILE=baseline` to disable the four switches. All profiles include the K6 3-bit prefill change. To undo K6, restore the previous matched binaries and kernel kit on both nodes. See [benchmark notes](PERFORMANCE.md). Always regenerate one config and copy it to both nodes. Stop a running trial before changing its configuration.
 
 Type the **two addresses of node0**, not the addresses of node1. The config generator reads your manifest and the tested vision bias hash. It sets eight slots, adaptive DSpark, 4 GiB cache, GPU prefetch, 256-token tail checkpoints and 1 MiB transfers. Use an idle pair. Stop other GPU services and pause their watchdogs using your own runbook first. Do not start two models on these GPUs.
 
@@ -123,7 +123,7 @@ read -rp 'node0 USB4 address on cable 1: ' IP1
 read -rp 'node0 USB4 address on cable 2: ' IP2
 ip route get "$IP1"; ip route get "$IP2"
 export TF_SERVE_CONF=$D/trial.conf
-# Choose one: conservative (generator default), combined (original pair), baseline (comparison).
+# Choose one: conservative (generator default), combined, calibrated (original pair), baseline (comparison).
 PROFILE=conservative
 python3 "$P/make_config.py" "$C" "$IP1" "$IP2" --profile "$PROFILE" > "$TF_SERVE_CONF"
 bash -n "$TF_SERVE_CONF"

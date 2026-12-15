@@ -1,6 +1,16 @@
 # StrixFold 1214 — DeepSeek V4.1 Flash on two AMD Strix Halo machines
 
-An unofficial patch set for [Shoestring-dev/StrixFold](https://github.com/Shoestring-dev/StrixFold/tree/89dd6b715f69d6d56035bcca03f87a040d91db54). Tested with two Ryzen AI MAX+ 395 systems, each with 128 GB unified memory and Radeon 8060S (gfx1151), linked by two USB4 cables. No NVIDIA hardware used.
+An unofficial patch set for [Shoestring-dev/StrixFold](https://github.com/Shoestring-dev/StrixFold/tree/89dd6b715f69d6d56035bcca03f87a040d91db54). The two PCs run one model together over **two direct USB4 cables**.
+
+## Tested hardware
+
+- **2 × Minisforum MS-S1 Max** mini PCs running Linux
+- **Per PC:** AMD Ryzen AI MAX+ 395, Radeon 8060S (gfx1151), 128 GB unified memory and a 2 TB PCIe Gen4 x4 NVMe SSD
+- **Interconnect:** two USB4 cables between the PCs, with a separate TCP/IP subnet on each link
+
+## K6 update
+
+The patch now reads two words instead of three per tile in the 3-bit GU64 prefill path. The [K6 measurements](PERFORMANCE.md#k6-and-calibrated-dspark) separate this change from the optional DSpark timing preset. The latest decode experiments did not improve single-chat speed and are not included.
 
 **[Combined GPU results and profile selection](PERFORMANCE.md)** — median effective 32K prefill rose from 1,458 to 1,616.5 tokens/s on the same 1214 build. All 17 paired reply hashes matched, but the optimized 2.5-bit path changed internal prediction scores. Eight-way aggregate throughput was 1.1% lower. This is an experimental source patch, not a turnkey installer. No weights, machine configs or binaries are included.
 
@@ -10,7 +20,7 @@ An unofficial patch set for [Shoestring-dev/StrixFold](https://github.com/Shoest
 
 ## Which profile should I use?
 
-**`combined` is running on the original two-box system.** It replaced 1017 after the [deployment checks](PERFORMANCE.md#deployment-checks). To reproduce its four optimization settings, select `--profile combined` in [step 5](REPRODUCE.md#5-configure-and-run-a-private-trial). The generator still defaults to `conservative` for users who prefer the original 2.5-bit arithmetic. Both profiles start on loopback only.
+Start with `conservative` (the default) for the original 2.5-bit arithmetic. Choose `combined` to enable the four prefill switches, or `calibrated` to also use the fixed DSpark timing table running on the original pair. Both opt-ins can change prediction scores. All profiles start on loopback only. See [step 5](REPRODUCE.md#5-configure-and-run-a-private-trial) and the [deployment checks](PERFORMANCE.md#deployment-checks).
 
 ## What changed
 
