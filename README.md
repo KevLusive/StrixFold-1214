@@ -2,7 +2,13 @@
 
 An unofficial patch set for [Shoestring-dev/StrixFold](https://github.com/Shoestring-dev/StrixFold/tree/89dd6b715f69d6d56035bcca03f87a040d91db54). The two PCs run one model together over **two direct USB4 cables**.
 
-## K6 performance — two 1214 quantizations
+## K7 · DERISKED 1214
+
+**73.40 tok/s code · 44.84 tok/s prose · 117.51 tok/s aggregate at eight clients.** On two Minisforum MS-S1 Max systems (Ryzen AI MAX+ 395, Radeon 8060S, 128 GB unified RAM and 2 TB PCIe Gen4 x4 NVMe each, Performance Mode, dual USB4), the calibrated K7 build cut total single-chat time by 1.41% versus K6 on the same 12 prompts. The 32K prefill numbers below are K6 measurements, not K7.
+
+[Download the full K7 patch](strixfold-1214-k7.patch) · [Paired results and replay](K7.md) · [Installation and rollback](REPRODUCE.md) · [DERISKED model](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw)
+
+## Historical K6 performance — two 1214 quantizations
 
 **[Download Mia-AiLab DERISKED EXL3 v3 2.9 bpw](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw)** · [Choose a checkpoint and reproduce](REPRODUCE.md#choose-the-checkpoint) · [Full comparison, previous bests and replay commands](DERISKED.md)
 
@@ -103,4 +109,4 @@ Expected: 143,744 entries and 107,253,233,480 payload bytes per rank, no mismatc
 
 ## Attribution
 
-Based on StrixFold and TensorFold. All changes shown in `strixfold-1214.patch` are downstream modifications, not an upstream release. See [LICENSE](LICENSE), [NOTICE](NOTICE), [third-party notices](THIRD_PARTY_NOTICES.md) and `LICENSES/`. Model licenses are separate.
+Based on StrixFold and TensorFold. All changes in both patch files are downstream modifications, not an upstream release. See [LICENSE](LICENSE), [NOTICE](NOTICE), [third-party notices](THIRD_PARTY_NOTICES.md) and `LICENSES/`. Model licenses are separate.

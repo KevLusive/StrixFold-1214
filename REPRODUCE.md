@@ -2,7 +2,9 @@
 
 This is an experimental **two-machine Linux build**, not a one-click installer. The tested setup used two Minisforum MS-S1 Max PCs (128 GB unified memory and a 2 TB PCIe Gen4 x4 NVMe SSD in each), two direct USB4 cables and a local HTTP server. No RDMA driver or custom firmware is needed for this TCP path. Use dedicated machines or an isolated maintenance window. Keep existing services and their model directories intact.
 
-**What was checked:** the published patch applies to the pinned tree and reproduces all 16 modified files hashed in the K6 deployment manifest. The CPU asset-only step generated matching token IDs and verified 1,048,576-row RoPE tables. The config renderer was checked against the upstream shell loader. The original GPU trial used separately staged files and longer RoPE tables. The entire fresh-install sequence below has not been rerun on two blank systems.
+**K7:** For the [DERISKED K7 run](K7.md), choose `PATCH=strixfold-1214-k7.patch`, `QUANT=derisked` and `--profile calibrated`. The two patches are alternatives, not a stack. Keep the previous deployment and paired configuration for rollback.
+
+**What was checked (K6):** the published patch applies to the pinned tree and reproduces all 16 modified files hashed in the K6 deployment manifest. The CPU asset-only step generated matching token IDs and verified 1,048,576-row RoPE tables. The config renderer was checked against the upstream shell loader. The original GPU trial used separately staged files and longer RoPE tables. The entire fresh-install sequence below has not been rerun on two blank systems.
 
 ## Choose the checkpoint
 
@@ -32,8 +34,9 @@ df -h ~
 git clone https://github.com/Shoestring-dev/StrixFold.git "$S"
 cd "$S"
 git switch -c mia-1214 89dd6b715f69d6d56035bcca03f87a040d91db54
-git apply --check "$P/strixfold-1214.patch"
-git apply "$P/strixfold-1214.patch"
+PATCH=strixfold-1214.patch  # or strixfold-1214-k7.patch for K7
+git apply --whitespace=nowarn --check "$P/$PATCH"
+git apply --whitespace=nowarn "$P/$PATCH"
 T=$S/tools/dsv41-hip
 QUANT=original  # change to derisked for the alternate checkpoint
 case "$QUANT" in
