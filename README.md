@@ -2,6 +2,12 @@
 
 An unofficial patch set for [Shoestring-dev/StrixFold](https://github.com/Shoestring-dev/StrixFold/tree/89dd6b715f69d6d56035bcca03f87a040d91db54). The two PCs run one model together over **two direct USB4 cables**.
 
+## K8 candidate · DERISKED 1214
+
+**74.715 tok/s code · 45.81 tok/s prose · 119.37 tok/s across eight clients.** In the paired K7 → K8 → K8 → K7 test, single-chat time fell 1.76%. Four-client throughput averaged 1.25% lower, and 32K retrieval was not faster. **K7 remains the production reference.**
+
+[Full optional K8 patch](strixfold-1214-k8.patch) · [Matched K7 comparison, limitations and replay](K8.md) · [Setup](REPRODUCE.md)
+
 ## K7 · DERISKED 1214
 
 **73.40 tok/s code · 44.84 tok/s prose · 117.51 tok/s aggregate at eight clients.** On two Minisforum MS-S1 Max systems (Ryzen AI MAX+ 395, Radeon 8060S, 128 GB unified RAM and 2 TB PCIe Gen4 x4 NVMe each, Performance Mode, dual USB4), the calibrated K7 build cut total single-chat time by 1.41% versus K6 on the same 12 prompts. The 32K prefill numbers below are K6 measurements, not K7.
@@ -109,4 +115,4 @@ Expected: 143,744 entries and 107,253,233,480 payload bytes per rank, no mismatc
 
 ## Attribution
 
-Based on StrixFold and TensorFold. All changes in both patch files are downstream modifications, not an upstream release. See [LICENSE](LICENSE), [NOTICE](NOTICE), [third-party notices](THIRD_PARTY_NOTICES.md) and `LICENSES/`. Model licenses are separate.
+Based on StrixFold and TensorFold. All changes in the patch files are downstream modifications, not an upstream release. See [LICENSE](LICENSE), [NOTICE](NOTICE), [third-party notices](THIRD_PARTY_NOTICES.md) and `LICENSES/`. Model licenses are separate.
