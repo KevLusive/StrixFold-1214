@@ -2,18 +2,18 @@
 
 An unofficial patch set for [Shoestring-dev/StrixFold](https://github.com/Shoestring-dev/StrixFold/tree/89dd6b715f69d6d56035bcca03f87a040d91db54). The two PCs run one model together over **two direct USB4 cables**.
 
-## K6 performance — prefill and decode
+## K6 performance — two 1214 quantizations
 
-| Workload | Measured speed |
-|---|---:|
-| **Prefill** · 32,534 uncached input tokens | **1,677.7 tokens/s** |
-| **Decode** · single chat, code | **82.52 tokens/s** |
-| **Decode** · single chat, prose | **42.07 tokens/s** |
-| 8 simultaneous chats · total across all clients | **124.68 tokens/s** |
+**[Download Mia-AiLab DERISKED EXL3 v3 2.9 bpw](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw)** · [Choose a checkpoint and reproduce](REPRODUCE.md#choose-the-checkpoint) · [Full comparison, previous bests and replay commands](DERISKED.md)
 
-These results use **K6 with `--profile calibrated`**, not the `conservative` default. Median time to first text was **19.39 s** across three cold prompts. A changed question that reused 32,256 tokens took **0.65 s** to first text. Single-chat decode rates are medians; the eight-chat figure includes prompt processing and is not a per-user speed.
+| Workload, tokens/s | Original 1214 | DERISKED 1214 |
+|---|---:|---:|
+| Prefill · 32,534 uncached tokens | **1,677.7** | 1,644.3 |
+| Single chat · code | **82.52** | 76.725 |
+| Single chat · prose | 42.07 | **44.55** |
+| 8 simultaneous chats · aggregate | **124.68** | 114.27 |
 
-[Benchmark method and results](PERFORMANCE.md#follow-up-decode-comparison) · [Reproduce this setup](REPRODUCE.md#5-configure-and-run-a-private-trial)
+Both use **K6 with `--profile calibrated`**, not the conservative default. DERISKED improved median prose speed but trailed the [historical original](PERFORMANCE.md#follow-up-decode-comparison) on code and simultaneous requests. Single-chat figures are medians across 192-token responses. Eight-chat throughput includes prompt processing and averages two 96-token bursts. These were separate runs on the same pair, not a controlled test of the weights alone. The original checkpoint remains the installation default.
 
 ## Tested hardware
 

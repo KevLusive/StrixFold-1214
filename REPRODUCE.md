@@ -4,6 +4,12 @@ This is an experimental **two-machine Linux build**, not a one-click installer. 
 
 **What was checked:** the published patch applies to the pinned tree and reproduces all 16 modified files hashed in the K6 deployment manifest. The CPU asset-only step generated matching token IDs and verified 1,048,576-row RoPE tables. The config renderer was checked against the upstream shell loader. The original GPU trial used separately staged files and longer RoPE tables. The entire fresh-install sequence below has not been rerun on two blank systems.
 
+## Choose the checkpoint
+
+The default is the original Mia-AiLab 1214 EXL3. For [DERISKED 2.9 bpw](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw/tree/f5258388af44e7e4bd6f4dbdb39e647887e28b1b), set `QUANT=derisked` instead of `QUANT=original` below and keep that shell through the download. This selects both the lock and its checkpoint manifest before the build. The original DeepSeek 1214 Engram pin stays the same. Use clean directories on both machines, never an existing installation: **the rank-cache filenames are identical but the bytes differ**. Keep the prior bundle and paired configs for rollback. If switching back, stop the trial and restore both together.
+
+The DERISKED hardware run used separately staged shards and local byte checks, not a clean run of this guide. The alternate pins were checked against the downloaded snapshot metadata. Do not bypass a failed verification. See [results and limitations](DERISKED.md).
+
 ## 1. Before downloading anything
 
 - **node1** builds and controls both processes. **node0** serves HTTP. Run the commands below in one Bash session on node1 unless stated otherwise. Within containers, run them inside the serving environment, not on the outer host. Both environments need persistent home directories. Use simple paths without spaces.
@@ -29,8 +35,14 @@ git switch -c mia-1214 89dd6b715f69d6d56035bcca03f87a040d91db54
 git apply --check "$P/strixfold-1214.patch"
 git apply "$P/strixfold-1214.patch"
 T=$S/tools/dsv41-hip
-cp "$P/inputs/source_lock.json" "$T/"
-cp "$P"/inputs/assets/*_1214.json "$T/assets/"
+QUANT=original  # change to derisked for the alternate checkpoint
+case "$QUANT" in
+  original) pins=$P/inputs ;;
+  derisked) pins=$P/inputs/derisked ;;
+  *) exit 1 ;;
+esac
+cp "$pins/source_lock.json" "$T/"
+cp "$pins/assets/checkpoint_1214.json" "$P/inputs/assets/original_1214.json" "$T/assets/"
 # deploy_rank0.sh archives the local commit, NOT the working tree.
 git add -f tools/dsv41-hip/test_pf_decode.py tools/dsv41-hip/assets/{checkpoint,original}_1214.json zig/src/families/dsv41/tail_step.zig
 git add -u
@@ -63,8 +75,9 @@ test -x "$B/tf-dsv41-check" && test -x "$HF"
 Use the actual 1214 files, not 1017 Engram tables. Do **not** also run the README's manual cache example. This step creates the manifest, token map, RoPE tables, both caches and full byte checks. The config caps table generation at 1,048,576 rows. Reserve 49 rows for the engine, leaving 1,048,527 shared positions. This is 49 fewer than our trial's pool, which used 1,114,112-row reference tables. Do not bypass the table-size check.
 
 ```bash
-"$HF" download Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw \
-  --revision 8aa45ea4118eefed38765e226634c1ea4e34279a --local-dir "$D/core"
+model_repo=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["checkpoint"]["repository"])' "$T/source_lock.json")
+model_rev=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["checkpoint"]["revision"])' "$T/source_lock.json")
+"$HF" download "$model_repo" --revision "$model_rev" --local-dir "$D/core"
 "$HF" download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   model-00047-of-00048.safetensors model-00048-of-00048.safetensors \
   --revision 1589ebaad349c28fa53ee02584ff0b48c1728522 --local-dir "$D/engram"
