@@ -2,13 +2,13 @@
 
 An unofficial patch set for [Shoestring-dev/StrixFold](https://github.com/Shoestring-dev/StrixFold/tree/89dd6b715f69d6d56035bcca03f87a040d91db54). The two PCs run one model together over **two direct USB4 cables**.
 
-## K8 candidate · DERISKED 1214
+## K8 production · DERISKED 1214
 
-**74.715 tok/s code · 45.81 tok/s prose · 119.37 tok/s across eight clients.** In the paired K7 → K8 → K8 → K7 test, single-chat time fell 1.76%. Four-client throughput averaged 1.25% lower, and 32K retrieval was not faster. **K7 remains the production reference.**
+**74.715 tok/s code · 45.81 tok/s prose · 119.37 tok/s across eight clients.** In the paired K7 → K8 → K8 → K7 test, single-chat time fell 1.76%. Four-client throughput averaged 1.25% lower, and 32K retrieval was not faster. **K8 is running on both test machines; K7 is the rollback build.** The production run uses `--profile calibrated`, not the conservative generator default.
 
-[Full optional K8 patch](strixfold-1214-k8.patch) · [Matched K7 comparison, limitations and replay](K8.md) · [Setup](REPRODUCE.md)
+[Full K8 patch](strixfold-1214-k8.patch) · [Matched K7 comparison, limitations and replay](K8.md) · [Setup](REPRODUCE.md)
 
-## K7 · DERISKED 1214
+## Historical K7 · DERISKED 1214
 
 **73.40 tok/s code · 44.84 tok/s prose · 117.51 tok/s aggregate at eight clients.** On two Minisforum MS-S1 Max systems (Ryzen AI MAX+ 395, Radeon 8060S, 128 GB unified RAM and 2 TB PCIe Gen4 x4 NVMe each, Performance Mode, dual USB4), the calibrated K7 build cut total single-chat time by 1.41% versus K6 on the same 12 prompts. The 32K prefill numbers below are K6 measurements, not K7.
 
@@ -70,7 +70,9 @@ Greedy decoding, thinking off, adaptive DSpark on, native vision, 8 slots, 1,048
 
 The uncached 1214 request worked out to about 1,424 prompt tokens/s including the short reply, **not** a raw GPU rate. These were separate trials, not a controlled A/B. The 1214 prose answers stopped naturally at 338 tokens rather than the expected 400, tripping the fixed-length benchmark assertion. Streaming, tool calling, six image checks and 16 concurrent requests passed. This does not establish numerical equivalence, relative intelligence or long-term stability. Server rank reported 1.3 GiB headroom after its 12.4 GiB reserve.
 
-## Applying the patch
+## Applying the original K6 patch
+
+For K8 with DERISKED, use the [two-machine guide](REPRODUCE.md) instead of the original-checkpoint example below.
 
 Run from this repository, with Git and the [upstream build prerequisites](https://github.com/Shoestring-dev/StrixFold/blob/89dd6b715f69d6d56035bcca03f87a040d91db54/docs/GETTING-STARTED.md). Use a separate checkout, not a running install.
 
@@ -88,7 +90,7 @@ zig build dsv41-cpu
 zig build -j2 native-hip test test-dsv41-hip-host -Dhipcc=/opt/rocm/bin/hipcc -Dhip-triton-kit="${HIP_TRITON_KIT:?set the gfx1151 kit path}"
 ```
 
-## Model inputs and cache checks
+## Original checkpoint inputs and cache checks
 
 Obtain the [Mia-AiLab EXL3 checkpoint](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw/tree/8aa45ea4118eefed38765e226634c1ea4e34279a) and shards 47 and 48 of the [official 1214 release](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/1589ebaad349c28fa53ee02584ff0b48c1728522) separately. The two Engram shards are **not** interchangeable with 1017. Budget about 416 GB for inputs plus 107 GB per rank cache and room for additional copies. The input locks retain upstream recipe provenance; the checkpoint and original snapshot pins are updated to 1214.
 

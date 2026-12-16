@@ -2,7 +2,7 @@
 
 This is an experimental **two-machine Linux build**, not a one-click installer. The tested setup used two Minisforum MS-S1 Max PCs (128 GB unified memory and a 2 TB PCIe Gen4 x4 NVMe SSD in each), two direct USB4 cables and a local HTTP server. No RDMA driver or custom firmware is needed for this TCP path. Use dedicated machines or an isolated maintenance window. Keep existing services and their model directories intact.
 
-**K7:** For the [DERISKED K7 run](K7.md), choose `PATCH=strixfold-1214-k7.patch`, `QUANT=derisked` and `--profile calibrated`. For the [K8 candidate](K8.md), use `PATCH=strixfold-1214-k8.patch` instead, with the same DERISKED pins and calibrated profile. Apply only one patch per clean checkout. Keep the previous deployment and paired configuration for rollback.
+**Match the [K8 production run](K8.md):** Set `PATCH=strixfold-1214-k8.patch`, `QUANT=derisked` and `PROFILE=calibrated` in the examples below. For the [K7 rollback build](K7.md), use `PATCH=strixfold-1214-k7.patch` with the same pins and profile. Apply only one patch per clean checkout. The examples still default to the original K6 checkpoint path and conservative profile.
 
 **What was checked (K6):** the published patch applies to the pinned tree and reproduces all 16 modified files hashed in the K6 deployment manifest. The CPU asset-only step generated matching token IDs and verified 1,048,576-row RoPE tables. The config renderer was checked against the upstream shell loader. The original GPU trial used separately staged files and longer RoPE tables. The entire fresh-install sequence below has not been rerun on two blank systems.
 
@@ -141,7 +141,7 @@ read -rp 'node0 USB4 address on cable 2: ' IP2
 ip route get "$IP1"; ip route get "$IP2"
 export TF_SERVE_CONF=$D/trial.conf
 # Choose one: conservative (generator default), combined, calibrated (original pair), baseline (comparison).
-PROFILE=conservative
+PROFILE=conservative  # set to calibrated for the K8 production comparison
 python3 "$P/make_config.py" "$C" "$IP1" "$IP2" --profile "$PROFILE" > "$TF_SERVE_CONF"
 bash -n "$TF_SERVE_CONF"
 scp "$TF_SERVE_CONF" node0:models/sf1214/trial.conf
