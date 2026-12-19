@@ -2,7 +2,7 @@
 
 This is an experimental **two-machine Linux build**, not a one-click installer. The tested setup used two Minisforum MS-S1 Max PCs (128 GB unified memory and a 2 TB PCIe Gen4 x4 NVMe SSD in each), two direct USB4 cables and a local HTTP server. No RDMA driver or custom firmware is needed for this TCP path. Use dedicated machines or an isolated maintenance window. Keep existing services and their model directories intact.
 
-**Match the [K8 production run](K8.md):** Set `PATCH=strixfold-1214-k8.patch`, `QUANT=derisked` and `PROFILE=calibrated` in the examples below. For the [K7 rollback build](K7.md), use `PATCH=strixfold-1214-k7.patch` with the same pins and profile. Apply only one patch per clean checkout. The examples still default to the original K6 checkpoint path and conservative profile.
+**Match [K9](K9.md):** Set `PATCH=strixfold-1214-k9.patch`, `QUANT=derisked` and `PROFILE=k9` in the examples below. Keep those settings together: the 4,096-row capacity is compiled in, while guarded checkpoints are enabled by the rank 0 wrapper. Use separate clean checkouts and deployment paths for each build. For [K8 rollback](K8.md), use `PATCH=strixfold-1214-k8.patch`, `QUANT=derisked`, `PROFILE=calibrated`. K7 also uses `calibrated` with its own patch. Never stack patches. Examples default to the original K6 checkpoint and conservative profile.
 
 **What was checked (K6):** the published patch applies to the pinned tree and reproduces all 16 modified files hashed in the K6 deployment manifest. The CPU asset-only step generated matching token IDs and verified 1,048,576-row RoPE tables. The config renderer was checked against the upstream shell loader. The original GPU trial used separately staged files and longer RoPE tables. The entire fresh-install sequence below has not been rerun on two blank systems.
 
@@ -34,7 +34,7 @@ df -h ~
 git clone https://github.com/Shoestring-dev/StrixFold.git "$S"
 cd "$S"
 git switch -c mia-1214 89dd6b715f69d6d56035bcca03f87a040d91db54
-PATCH=strixfold-1214.patch  # or strixfold-1214-k7.patch or strixfold-1214-k8.patch
+PATCH=strixfold-1214.patch  # or strixfold-1214-k7.patch or strixfold-1214-k8.patch or strixfold-1214-k9.patch
 git apply --whitespace=nowarn --check "$P/$PATCH"
 git apply --whitespace=nowarn "$P/$PATCH"
 T=$S/tools/dsv41-hip
@@ -140,8 +140,8 @@ read -rp 'node0 USB4 address on cable 1: ' IP1
 read -rp 'node0 USB4 address on cable 2: ' IP2
 ip route get "$IP1"; ip route get "$IP2"
 export TF_SERVE_CONF=$D/trial.conf
-# Choose one: conservative (generator default), combined, calibrated (original pair), baseline (comparison).
-PROFILE=conservative  # set to calibrated for the K8 production comparison
+# Choose one: conservative (generator default), combined, calibrated (K6–K8), k9 (K9 only), baseline (comparison).
+PROFILE=conservative  # set to k9 for K9, calibrated for K8
 python3 "$P/make_config.py" "$C" "$IP1" "$IP2" --profile "$PROFILE" > "$TF_SERVE_CONF"
 bash -n "$TF_SERVE_CONF"
 scp "$TF_SERVE_CONF" node0:models/sf1214/trial.conf

@@ -2,9 +2,17 @@
 
 An unofficial patch set for [Shoestring-dev/StrixFold](https://github.com/Shoestring-dev/StrixFold/tree/89dd6b715f69d6d56035bcca03f87a040d91db54). The two PCs run one model together over **two direct USB4 cables**.
 
-## K8 production · DERISKED 1214
+## K9 production · DERISKED 1214
 
-**74.715 tok/s code · 45.81 tok/s prose · 119.37 tok/s across eight clients.** In the paired K7 → K8 → K8 → K7 test, single-chat time fell 1.76%. Four-client throughput averaged 1.25% lower, and 32K retrieval was not faster. **K8 is running on both test machines; K7 is the rollback build.** The production run uses `--profile calibrated`, not the conservative generator default.
+**1,584.6 tok/s effective cold prefill at 32K · 74.395 tok/s code · 45.63 tok/s prose · 119.51 tok/s aggregate at eight clients.** Fresh K9 replay on two Minisforum MS-S1 Max PCs in Performance Mode, each with Ryzen AI MAX+ 395, Radeon 8060S, 128 GB unified memory and 2 TB PCIe Gen4 x4 NVMe. Dual USB4 TCP, DSpark and vision enabled.
+
+In a separate paired K8 comparison, time to first text fell **4.92% on the 32K cold prompt** and **23.09% on its changed follow-up**. Concurrent throughput averaged 0.33–0.63% lower; reported active memory increased by 2.20 GiB. Both machines run K9 with `--profile k9`. K8 is the rollback build.
+
+[Full K9 patch](strixfold-1214-k9.patch) · [Benchmarks, replay and limitations](K9.md) · [Step-by-step setup](REPRODUCE.md) · [DERISKED 2.9 bpw weights](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw)
+
+## Historical K8 · DERISKED 1214
+
+**74.715 tok/s code · 45.81 tok/s prose · 119.37 tok/s across eight clients.** In the paired K7 → K8 → K8 → K7 test, single-chat time fell 1.76%. Four-client throughput averaged 1.25% lower, and 32K retrieval was not faster. The K8 run used `--profile calibrated`, not the conservative generator default.
 
 [Full K8 patch](strixfold-1214-k8.patch) · [Matched K7 comparison, limitations and replay](K8.md) · [Setup](REPRODUCE.md)
 
@@ -72,7 +80,7 @@ The uncached 1214 request worked out to about 1,424 prompt tokens/s including th
 
 ## Applying the original K6 patch
 
-For K8 with DERISKED, use the [two-machine guide](REPRODUCE.md) instead of the original-checkpoint example below.
+For K9 with DERISKED, use the [two-machine guide](REPRODUCE.md) instead of the original-checkpoint example below.
 
 Run from this repository, with Git and the [upstream build prerequisites](https://github.com/Shoestring-dev/StrixFold/blob/89dd6b715f69d6d56035bcca03f87a040d91db54/docs/GETTING-STARTED.md). Use a separate checkout, not a running install.
 

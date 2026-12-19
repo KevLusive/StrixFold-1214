@@ -1,0 +1,2624 @@
+diff --git a/tools/dsv41-hip/inventory_checkpoint.py b/tools/dsv41-hip/inventory_checkpoint.py
+index ffb2da9..3a252cd 100644
+--- a/tools/dsv41-hip/inventory_checkpoint.py
++++ b/tools/dsv41-hip/inventory_checkpoint.py
+@@ -177,13 +177,17 @@ def rank_plan(raw: dict, tensors: dict, rank: int, world: int = 2, dspark=True)
+ 
+     def plain(name, dtype=None):
+         nonlocal offset
+-        t = tensors.get(name)
++        # 1214 layout study only; no effect on checkpoint authentication.
++        alias = {'mtp.2.markov_head.embed.weight': 'mtp.2.markov_head.markov_w1.weight',
++                 'mtp.2.markov_head.head.weight': 'mtp.2.markov_head.markov_w2.weight'}
++        t = tensors.get(name, tensors.get(alias.get(name)))
+         if t is None:
+             raise InputError(f"rank {rank} needs missing tensor {name}")
+         out_dtype = dtype or t["dtype"]
+         if out_dtype not in RANK_DTYPES:
+             raise InputError(f"unsupported rank dtype {out_dtype}: {name}")
+-        if out_dtype != t["dtype"] and (t["dtype"], out_dtype) != ("F16", "F32"):
++        widen = name.endswith((".engram.k_weight", ".engram.q_weight")) and t["dtype"] == "BF16" and out_dtype == "F32"
++        if not widen and out_dtype != t["dtype"] and (t["dtype"], out_dtype) != ("F16", "F32"):
+             raise InputError(f"pinned loader does not support {t['dtype']} -> {out_dtype}: {name}")
+         key = name + "|" + ("torch." + RANK_DTYPES[dtype] if dtype else "None")
+         size = math.prod(t["shape"]) * DTYPE_BYTES[out_dtype]
+@@ -193,6 +197,18 @@ def rank_plan(raw: dict, tensors: dict, rank: int, world: int = 2, dspark=True)
+     def exl3(prefix, cols=None, rows=None, k=None, n=None):
+         nonlocal offset
+         source = tensors.get(prefix + ".trellis")
++        if source is None and prefix.endswith((".engram.wkv", ".attn.compressor.wkv", ".attn.compressor.wgate", ".attn.indexer.wk")):
++            t = tensors.get(prefix + ".weight")
++            if not t or t["dtype"] != "F16" or len(t["shape"]) != 2 or cols is not None:
++                raise InputError(f"bad dense projection {prefix}")
++            height, width = t["shape"]
++            lo, hi = rows or (0, width)
++            if not 0 <= lo < hi <= width or (k and k != hi-lo) or (n and n != height):
++                raise InputError(f"dense slice mismatch {prefix}")
++            size = height * (hi-lo) * 2
++            entries.append([f"{prefix}|None|{rows}|dense", "float16", [height, hi-lo], offset, size])
++            offset += size
++            return
+         if source is None:
+             raise InputError(f"rank {rank} needs missing trellis {prefix}")
+         shape = source["shape"]
+diff --git a/tools/dsv41-hip/test_pf_decode.py b/tools/dsv41-hip/test_pf_decode.py
+new file mode 100644
+index 0000000..87c6895
+--- /dev/null
++++ b/tools/dsv41-hip/test_pf_decode.py
+@@ -0,0 +1,80 @@
++"""CPU-only differential test of both HIP prefill window paths, before MUL1."""
++from pathlib import Path
++import subprocess
++import tempfile
++
++HIP = Path(__file__).resolve().parents[2] / 'zig/kernels/hip/dsv41'
++pf = (HIP / 'exl3_pf.hip').read_text()
++generic = (HIP / 'exl3.hip').read_text()
++
++
++def section(src, start, end):
++    i = src.index(start)
++    return src[i:src.index(end, i)]
++
++
++def test_pf_decode():
++    # Use the actual pair shifts, replacing hash/SAD with identity/packing so
++    # even two states that collide in MUL1 cannot conceal a wrong bit.
++    src = r'''
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <random>
++#define __host__
++#define __device__
++#define __forceinline__ inline
++#define AS1
++#define __builtin_nontemporal_load(p) (*(p))
++#define __builtin_amdgcn_alignbit(a,b,s) uint32_t(((uint64_t(a)<<32)|uint32_t(b))>>((s)&31))
++#define __builtin_amdgcn_ubfe(a,s,n) (((a)>>(s))&65535u)
++#define __builtin_amdgcn_sad_u8(a,b,c) (a)
++#define __builtin_amdgcn_sad_hi_u8(a,b,c) (((a)<<16)|(c))
++#define mul1_hi(a) ((a)>>16)
++#define mul1_lo(a) ((a)&65535u)
++#define mul1_hash(a) (a)
++#define mul1_prod(a) (a)
++struct u32x4 {uint32_t x,y,z,w;};
++''' + section(generic, 'template <int K2>\n__host__ __device__ constexpr int stream_end', '// x * 0x83') + section(generic, 'template <int D>\n__device__ __forceinline__ uint32_t decode_pair', '    h2 hv') + 'return s;}\n' + section(generic, 'template <int K2>\n__device__ __forceinline__ void decode_own', '\n}') + '\n}\n'
++    src += section(pf[pf.index('uint32_t mul1_lo'):], 'template <int ', '    h2 hv = __builtin_bit_cast(h2, s);') + 'return s;}\n'
++    src += section(pf, '// Per lane (column', '__device__ __forceinline__ f16x16 load_b')
++    src += section(pf, '// PF_RAWREG (default', '\n};\n\ntemplate <int ') + '\n};\n'
++    src += r'''
++template<int K2> bool check(){
++    constexpr int W = 4*K2;
++    if (Raw2<K2>::TW != W) {printf("K2=%d expected %d words, got %d\n",K2,W,Raw2<K2>::TW); return false;}
++    std::mt19937 rng(1214);
++    for(int n=0;n<64*W+128;n++){
++        uint32_t data[2*W]={}, stage[Raw2<K2>::ST_W];
++        if(n<64*W) data[n/32]=1u<<(n%32); else for(auto &x:data)x=rng();
++        alignas(16) BSlot lds={}, reg={};
++        for(int l=0;l<32;l++){
++            Raw2<K2> a; a.load(data,l); a.stage(stage,l);
++            if constexpr(K2<=10){LaneRaw<K2> d(l); RawReg<K2, K2 == 6> b; static_assert(sizeof(b)==(K2==6?4:6)*sizeof(uint32_t)); b.load(data,d); b.decode_store(d,reg);}
++        }
++        for(int l=0;l<32;l++){
++            LaneDec<K2> d(l); Words<K2> w; w.read(stage,d); w.decode_store(d,lds,l);
++            for(int t=0;t<2;t++){
++                uint32_t ref[4]; decode_own(data+t*W,LaneWin<K2>(l),ref);
++                if(memcmp(ref,lds[t][l/16][l%16],16) || (K2<=10 && memcmp(ref,reg[t][l/16][l%16],16))){
++                    printf("K2=%d case=%d tile=%d lane=%d mismatch\n",K2,n,t,l);return false;
++                }
++            }
++        }
++    }
++    printf("K2=%d: %d adjacent tile pairs passed\n",K2,64*W+128); return true;
++}
++int main(){return !(check<5>() && check<4>() && check<6>() && check<8>() && check<10>() && check<12>());}
++'''
++    with tempfile.TemporaryDirectory() as tmp:
++        exe = Path(tmp) / 'decode'
++        for packed in (0, 1):
++            print(f'PF_PK16={packed}', flush=True)
++            subprocess.run(['g++', '-std=c++17', '-O2', '-fno-strict-aliasing',
++                            f'-DPF_PK16={packed}', '-x', 'c++', '-', '-o', exe],
++                           input=src, text=True, check=True)
++            subprocess.run([exe], check=True)
++
++
++if __name__ == '__main__':
++    test_pf_decode()
+diff --git a/zig/kernels/hip/dsv41/dense.hip b/zig/kernels/hip/dsv41/dense.hip
+index 081250b..5b3137b 100644
+--- a/zig/kernels/hip/dsv41/dense.hip
++++ b/zig/kernels/hip/dsv41/dense.hip
+@@ -2,11 +2,11 @@
+  * launches them, hip_load.zig binds them). Some fine-tuned packs store attn.wo_b and ffn.shared_experts.w2
+  * of layers 10-36 as BF16 weights [N, K] instead of EXL3 parts; each rank holds the K rows of its split (plan.zig).
+  *
+- * tf_ds_dense_gemv: a decode / verify window's rows through one such weight (prompt chunks take hipBLAS GemmEx).
++ * tf_ds_dense_gemv: decode / verify rows, and prompt rows for FP16 compressor, index key and Engram weights.
+  * Row invariance (k-dec's contract for the decode paths: a row's outputs are the bits it gets when it runs alone):
+  * every row's sum is the same arithmetic whatever the window's rows, its place in the window or the other rows'
+  * values. Lane l of the wave that owns output column n keeps one fp32 partial per row: over the K tiles in order,
+- * the tile's elements l * E .. l * E + E - 1 in order, each w * x (both bf16, exact in fp32) folded in with one fma
++ * the tile's elements l * E .. l * E + E - 1 in order, each w * x (bf16 x, bf16 or fp16 w) folded in with one fma
+  * (the kit's -ffp-contract=off leaves fmaf the only fused op); the tile width (256, or 128 when K is no multiple of
+  * 256, E = width / 32) depends on K alone. The 32 partials are then summed by xor shuffles 16, 8, 4, 2, 1, and lane 0
+  * stores y = sum, or y = y + sum (one fp32 add: the shared expert added after the routed experts' slots, as the
+@@ -32,21 +32,25 @@
+ #define TF_DS_DENSE_WCOLS 4 // output columns a wave
+ #define TF_DS_DENSE_PASS 8 // rows a pass
+ 
+-template <int E>
++template <int E, bool FP16 = false>
+ static __device__ inline void tf_ds_dense_load(const uint16_t* p, float (&out)[8]) {
++    uint32_t w[E / 2];
+     if constexpr (E == 8) {
+         const uint4 v = *reinterpret_cast<const uint4*>(p);
+-        const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+-#pragma unroll
+-        for (int j = 0; j < 4; ++j) {
+-            out[2 * j] = __uint_as_float(w[j] << 16);
+-            out[2 * j + 1] = __uint_as_float(w[j] & 0xffff0000u);
+-        }
++        w[0] = v.x; w[1] = v.y; w[2] = v.z; w[3] = v.w;
+     } else {
+         const uint2 v = *reinterpret_cast<const uint2*>(p);
+-        const uint32_t w[2] = {v.x, v.y};
++        w[0] = v.x; w[1] = v.y;
++    }
+ #pragma unroll
+-        for (int j = 0; j < 2; ++j) {
++    for (int j = 0; j < E / 2; ++j) {
++        if constexpr (FP16) {
++            // Copy both flat halves together, avoiding the gfx1151 lane extraction bug.
++            _Float16 pair[2];
++            __builtin_memcpy(pair, &w[j], sizeof(pair));
++            out[2 * j] = float(pair[0]);
++            out[2 * j + 1] = float(pair[1]);
++        } else {
+             out[2 * j] = __uint_as_float(w[j] << 16);
+             out[2 * j + 1] = __uint_as_float(w[j] & 0xffff0000u);
+         }
+@@ -56,18 +60,24 @@ static __device__ inline void tf_ds_dense_load(const uint16_t* p, float (&out)[8
+ // A wave's 4 columns over a pass of up to 8 rows: every K tile's weights for the 4 columns are loaded first (16 or 8
+ // bytes a lane each: the next tile's while this one's are used), then each row's x (from L1 / L2: the window's rows
+ // are read by every wave) folded into its 4 partials. No LDS and no block barrier: the waves run apart.
+-template <int E>
++template <int E, bool FP16 = false>
+ static __device__ void tf_ds_dense_gemv_body(const uint16_t* w, const uint16_t* x, float* y, int32_t k, int32_t n,
+-                                             int32_t rows, int64_t ldx, int64_t ldy, int32_t accumulate) {
++                                             int32_t rows, int64_t ldx, int64_t ldy, int32_t flags) {
+     constexpr int tile = 32 * E;
+     const int lane = threadIdx.x & 31;
+     const int wave = threadIdx.x >> 5;
+-    const int c0 = (blockIdx.x * TF_DS_DENSE_WAVES + wave) * TF_DS_DENSE_WCOLS;
++    // Bit 3: assign neighboring workgroups to different row passes of the same
++    // Engram weight tile. Host selects a power of two number of stripes.
++    const unsigned idx = blockIdx.x + blockIdx.y * gridDim.x;
++    const unsigned stripe = (flags & 8) ? idx & (gridDim.y - 1) : blockIdx.y;
++    const unsigned col_block = (flags & 8) ? idx >> (__builtin_ctz(gridDim.y)) : blockIdx.x;
++    const int c0 = (col_block * TF_DS_DENSE_WAVES + wave) * TF_DS_DENSE_WCOLS;
+     if (c0 >= n) return;
+     const uint16_t* wc[TF_DS_DENSE_WCOLS];
+ #pragma unroll
+     for (int c = 0; c < TF_DS_DENSE_WCOLS; ++c) wc[c] = w + int64_t(min(c0 + c, n - 1)) * k + lane * E;
+-    for (int r0 = 0; r0 < rows; r0 += TF_DS_DENSE_PASS) {
++    // Each grid-y slice owns disjoint row passes, preserving the reduction order.
++    for (int r0 = int(stripe) * TF_DS_DENSE_PASS; r0 < rows; r0 += int(gridDim.y) * TF_DS_DENSE_PASS) {
+         const int rr = min(TF_DS_DENSE_PASS, rows - r0);
+         float acc[TF_DS_DENSE_WCOLS][TF_DS_DENSE_PASS];
+ #pragma unroll
+@@ -76,12 +86,12 @@ static __device__ void tf_ds_dense_gemv_body(const uint16_t* w, const uint16_t*
+             for (int r = 0; r < TF_DS_DENSE_PASS; ++r) acc[c][r] = 0.0f;
+         float wv[TF_DS_DENSE_WCOLS][8];
+ #pragma unroll
+-        for (int c = 0; c < TF_DS_DENSE_WCOLS; ++c) tf_ds_dense_load<E>(wc[c], wv[c]);
++        for (int c = 0; c < TF_DS_DENSE_WCOLS; ++c) tf_ds_dense_load<E, FP16>(wc[c], wv[c]);
+         for (int t = 0; t < k; t += tile) {
+             float wn[TF_DS_DENSE_WCOLS][8];
+             if (t + tile < k) {
+ #pragma unroll
+-                for (int c = 0; c < TF_DS_DENSE_WCOLS; ++c) tf_ds_dense_load<E>(wc[c] + t + tile, wn[c]);
++                for (int c = 0; c < TF_DS_DENSE_WCOLS; ++c) tf_ds_dense_load<E, FP16>(wc[c] + t + tile, wn[c]);
+             }
+ #pragma unroll
+             for (int r = 0; r < TF_DS_DENSE_PASS; ++r) {
+@@ -100,7 +110,7 @@ static __device__ void tf_ds_dense_gemv_body(const uint16_t* w, const uint16_t*
+ #pragma unroll
+                 for (int c = 0; c < TF_DS_DENSE_WCOLS; ++c)
+ #pragma unroll
+-                    for (int j = 0; j < 8; ++j) wv[c][j] = wn[c][j];
++                    for (int j = 0; j < E; ++j) wv[c][j] = wn[c][j];
+             }
+         }
+ #pragma unroll
+@@ -116,23 +126,30 @@ static __device__ void tf_ds_dense_gemv_body(const uint16_t* w, const uint16_t*
+                 v += __shfl_xor(v, 2);
+                 v += __shfl_xor(v, 1);
+                 if (lane == 0 && col < n) {
+-                    float* out = y + int64_t(r0 + r) * ldy + col;
+-                    *out = accumulate ? *out + v : v;
++                    const int64_t i = int64_t(r0 + r) * ldy + col;
++                    if (flags & 4) reinterpret_cast<__hip_bfloat16*>(y)[i] = __float2bfloat16(v);
++                    else y[i] = (flags & 1) ? y[i] + v : v;
+                 }
+             }
+         }
+     }
+ }
+ 
+-// y [rows, n] fp32 (rows ldy apart) = (y +) x [rows, k] bf16 (rows ldx apart) . w^T, w bf16 [n, k]; a block of 256
+-// threads owns 32 output columns (grid n / 32, rounded up). k a multiple of 128; w and x's rows 16-byte aligned.
++// Last i32 keeps the old ABI: bit 0 accumulates fp32, bit 1 selects FP16 weights, bit 2 stores bf16
++// instead of fp32 (overwrite only). x is always bf16; both strides count elements, not bytes.
++// A block of 256 threads owns 32 output columns (grid n / 32, rounded up). k a multiple of 128; w and x's rows 16-byte aligned.
+ extern "C" __global__ void __launch_bounds__(256) tf_ds_dense_gemv(const uint16_t* w, const uint16_t* x, float* y, int32_t k,
+                                                                    int32_t n, int32_t rows, int64_t ldx, int64_t ldy,
+-                                                                   int32_t accumulate) {
++                                                                   int32_t flags) {
++    if (flags & 2) {
++        if (k % 256 == 0) tf_ds_dense_gemv_body<8, true>(w, x, y, k, n, rows, ldx, ldy, flags);
++        else tf_ds_dense_gemv_body<4, true>(w, x, y, k, n, rows, ldx, ldy, flags);
++        return;
++    }
+     if (k % 256 == 0)
+-        tf_ds_dense_gemv_body<8>(w, x, y, k, n, rows, ldx, ldy, accumulate);
++        tf_ds_dense_gemv_body<8>(w, x, y, k, n, rows, ldx, ldy, flags);
+     else
+-        tf_ds_dense_gemv_body<4>(w, x, y, k, n, rows, ldx, ldy, accumulate);
++        tf_ds_dense_gemv_body<4>(w, x, y, k, n, rows, ldx, ldy, flags);
+ }
+ 
+ // h [rows, width] bf16 (rows ldh apart) = silu(min(g, limit)) * clamp(u, -limit, limit) of g, u fp32 [rows, width]
+@@ -179,4 +196,4 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_dense_edit(const float*
+         const float v = g[j] * fmaf(-s, r[j], yr[j]);
+         orow[j] = accumulate ? orow[j] + v : v;
+     }
+-}
++}
+\ No newline at end of file
+diff --git a/zig/kernels/hip/dsv41/exl3.hip b/zig/kernels/hip/dsv41/exl3.hip
+index 100765d..2dab4f7 100644
+--- a/zig/kernels/hip/dsv41/exl3.hip
++++ b/zig/kernels/hip/dsv41/exl3.hip
+@@ -1908,3 +1908,501 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_exl3_l2_prefetch(tf_ds_p
+         asm volatile("" ::"v"(acc));
+     }
+ }
++
++namespace {
++template <int LO, int HI, int EPI>
++__device__ __forceinline__ void prefix_body(const __half* X0, const __half* X1, const int64_t* TP0, const int64_t* TP1,
++                                                const int32_t* K2_0, const int32_t* K2_1, const int32_t* uids,
++                                                const int32_t* ucount, const int32_t* members, float* Z, int K, int N, int P,
++                                                int SK, int maxm, int slots, const tf_ds_exl3_decode_epi& ep) {
++    constexpr int W = 4, RR = 8;
++    __shared__ __attribute__((aligned(16))) uint32_t stage[W][8 * 4 * HI];
++    __shared__ __attribute__((aligned(16))) float red[W][RR][128];
++    __shared__ int rows_sh[16];
++    __shared__ int last_sh;
++    constexpr int MT = 1;
++    constexpr int NY = 9, NZ = 8;
++    const int lin = blockIdx.x + gridDim.x * (blockIdx.y + NY * blockIdx.z);
++    const int ur = lin / (NY * NZ), rem = lin % (NY * NZ);
++    const int nu = ucount[0];
++    if (ur >= nu) return;
++    const int u = nu - 1 - ur, by = rem % NY, bz = rem / NY;
++    const int mtile = bz % MT;
++    const int split = (bz / MT) % SK;
++    const int mat = bz / MT / SK;
++    const _Float16* X = reinterpret_cast<const _Float16*>(mat ? X1 : X0);
++    const int e = uids[u];
++    const uint32_t* T = reinterpret_cast<const uint32_t*>(mat ? TP1[e] : TP0[e]);
++    const int k2 = mat ? K2_1[e] : K2_0[e];
++    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int KT = K >> 4, NTILES = N >> 4;
++    const int* pick = reinterpret_cast<const int*>(ep.pick);
++
++    if (threadIdx.x < 16) {
++        const int m = mtile * 16 + threadIdx.x;
++        rows_sh[threadIdx.x] = member_p(m < maxm ? members[u * maxm + m] : -1, slots);
++    }
++    __syncthreads();
++    if (rows_sh[0] < 0) return;                             // members come first, so this tile is empty
++    if constexpr (EPI == 2) {
++        if (ep.ready) {                                     // the expert's Xd rows (the gate / up launch ran before)
++            const int epoch_v = *reinterpret_cast<const int*>(ep.epoch);
++            if (threadIdx.x == 0)
++                while (ld_acquire(reinterpret_cast<const int*>(ep.ready) + u) != epoch_v) __builtin_amdgcn_s_sleep(2);
++            __syncthreads();
++        }
++    }
++    // the tile's member rows (a prefix), each in the 1-row order: a row's outputs do not depend on who shares its expert;
++    // the rows' staging is the wave's first 128 floats of red, free until the reduction (its barrier)
++    const int nrows = __builtin_popcount((uint32_t)__ballot(lane < 16 && rows_sh[lane & 15] >= 0));
++    const int cu = nrows;
++    __builtin_assume(nrows>=1 && nrows<=8);
++    const int ra = rows_sh[min(lane >> 1, nrows - 1)];
++    const int per_split = KT / SK, per_warp = per_split / W;
++    const int kt0 = split * per_split + wave * per_warp;
++    const int nt0 = by * 8;
++    f32x8 acc[8];
++#pragma unroll
++    for (int t = 0; t < 8; ++t) acc[t] = (f32x8){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
++#define TF_DS_EXL3_CP(K2_)                                                                                              \
++    if (nrows == 1) strip_tiles_1row<K2_>(T + (size_t)nt0 * (4 * K2_), (int64_t)NTILES * (4 * K2_), kt0, per_warp, X + (size_t)rows_sh[0] * K, stage[wave], lane, acc); \
++    else strip_tiles_rows<K2_>(T + (size_t)nt0 * (4 * K2_), (int64_t)NTILES * (4 * K2_), kt0, per_warp, X + (size_t)ra * K, nrows, stage[wave], reinterpret_cast<uint4*>(&red[wave][0][0]), lane, acc)
++    TF_DS_EXL3_K2_SWITCH(k2, LO, HI, TF_DS_EXL3_CP)
++#undef TF_DS_EXL3_CP
++
++#pragma unroll
++    for (int hp = 0; hp < 1; ++hp) {
++        if (hp > 0 && rows_sh[8] < 0) break;
++        __syncthreads();                                    // red is reused by the second half
++#pragma unroll
++        for (int t = 0; t < 8; ++t)
++#pragma unroll
++            for (int i = 0; i < (nrows+1)/2; ++i) red[wave][2 * i + (lane >> 4)][t * 16 + (lane & 15)] = acc[t][4 * hp + i];
++        __syncthreads();
++        if constexpr (EPI != 2) {
++            for (int idx = threadIdx.x; idx < nrows * 128; idx += W * 32) {
++                const int row = idx >> 7, col = idx & 127;
++                const int r = rows_sh[row + RR * hp];
++                if (r < 0) continue;
++                float s = red[0][row][col];
++#pragma unroll
++                for (int w = 1; w < W; ++w) s += red[w][row][col];
++                Z[(((size_t)mat * SK + split) * P + r) * N + nt0 * 16 + col] = s;
++            }
++        } else {
++            const int n = by * 128 + 4 * lane;
++            const __half* svh_d = reinterpret_cast<const __half*>(ep.svh_d);
++            float* y = reinterpret_cast<float*>(ep.y);
++            const float* wts = reinterpret_cast<const float*>(ep.wts);
++            for (int row = wave; row < nrows; row += W) {
++                const int p = rows_sh[row + RR * hp];
++                if (p < 0) continue;
++                float v[4];
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    float s = red[0][row][4 * lane + j];
++#pragma unroll
++                    for (int w = 1; w < W; ++w) s += red[w][row][4 * lane + j];
++                    v[j] = s;
++                }
++                fwht128(v, lane);
++                float* yo = y + (size_t)p * N + n;
++#pragma unroll
++                for (int j = 0; j < 4; ++j) yo[j] = v[j] * HAD_SCALE * __half2float(svh_d[(size_t)e * N + n + j]);
++                if (wts == nullptr) continue;
++                __threadfence();
++                const int r = p / slots;
++                int last = 0;
++                if (lane == 0) {
++                    int target = 0;
++                    for (int q = 0; q < slots; ++q) {
++                        const int pe = pick[r * slots + q];
++                        target += pe >= 0 && pe < ep.E;
++                    }
++                    int* c = reinterpret_cast<int*>(ep.cnt) + r * NY + by;
++                    const int before = atomicAdd(c, 1);
++                    last = before == target - 1;
++                    if (last) *c = 0;
++                }
++                last = __shfl(last, 0, 32);
++                if (!last) continue;
++                __threadfence();
++                float a4[4] = {0.f, 0.f, 0.f, 0.f};
++                for (int q = 0; q < slots; ++q) {
++                    const float w = wts[r * slots + q];
++                    const int pq = r * slots + q;
++                    const int pe = pick[pq];
++                    float yv[4] = {0.f, 0.f, 0.f, 0.f};
++                    if ((pe >= 0 && pe < ep.E) || ep.store_y)
++#pragma unroll
++                        for (int j = 0; j < 4; ++j) yv[j] = ld_cg(y + (size_t)pq * N + n + j);
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) a4[j] = fmaf(w, yv[j], a4[j]);
++                }
++                const float* add = reinterpret_cast<const float*>(ep.add);
++                float* out = reinterpret_cast<float*>(ep.out);
++#pragma unroll
++                for (int j = 0; j < 4; ++j) out[(size_t)r * N + n + j] = add ? a4[j] + add[(size_t)r * N + n + j] : a4[j];
++            }
++        }
++    }
++    if constexpr (EPI == 1) {
++        __threadfence();
++        __syncthreads();
++        if (threadIdx.x == 0) {
++            const int target = (NZ / MT) * ((cu + 15) / 16);      // mats x splits programs a live member tile
++            int* c = reinterpret_cast<int*>(ep.cnt) + u * NY + by;
++            const int before = atomicAdd(c, 1);
++            last_sh = before == target - 1;
++            if (last_sh) *c = 0;
++        }
++        __syncthreads();
++        if (!last_sh) return;
++        __threadfence();
++        const int n = by * 128 + 4 * lane;
++        for (int m = wave; m < cu; m += W) {
++            const int p = rows_sh[m];
++            float gv[4], uv[4];
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                float sg = 0.f, su = 0.f;
++                for (int s = 0; s < SK; ++s) {
++                    sg += ld_cg(Z + ((size_t)(0 * SK + s) * P + p) * N + n + j);
++                    su += ld_cg(Z + ((size_t)(1 * SK + s) * P + p) * N + n + j);
++                }
++                gv[j] = sg;
++                uv[j] = su;
++            }
++            gateup_act(gv, uv, lane, reinterpret_cast<const __half*>(ep.svh_g), reinterpret_cast<const __half*>(ep.svh_u),
++                       reinterpret_cast<const __half*>(ep.suh_d), e, N, n, ep.limit, ep.act_mode,
++                       reinterpret_cast<__half*>(ep.xd) + (size_t)p * N + n);
++        }
++        if (ep.ready) {
++            // the expert's last column block publishes its rows to down's programs (they wait on ready[place])
++            __threadfence();
++            __syncthreads();
++            int* ready_cnt = reinterpret_cast<int*>(ep.ready_cnt);
++            if (threadIdx.x == 0) last_sh = atomicAdd(ready_cnt + u, 1) == NY - 1;
++            __syncthreads();
++            if (threadIdx.x == 0 && last_sh) {
++                ready_cnt[u] = 0;
++                __threadfence();
++                st_release(reinterpret_cast<int*>(ep.ready) + u, *reinterpret_cast<const int*>(ep.epoch));
++            }
++        }
++    }
++}
++
++}
++#define TF_DS_EXL3_GROUPED_ARGS                                                                                         \
++    const __half *X0, const __half *X1, const int64_t *TP0, const int64_t *TP1, const int32_t *K2_0, const int32_t *K2_1, \
++        const int32_t *uids, const int32_t *ucount, const int32_t *members, float *Z, int32_t K, int32_t N, int32_t P
++    extern "C" __global__ void __launch_bounds__(128) tf_ds_gate_prefix(          
++        TF_DS_EXL3_GROUPED_ARGS, int32_t SK, int32_t maxm, int32_t slots, tf_ds_exl3_decode_epi ep) {                   
++        prefix_body<2, 10, 1>(X0, X1, TP0, TP1, K2_0, K2_1, uids, ucount, members, Z, 5120, 1152, P, 4, maxm, 7, ep); 
++    }                                                                                                                   
++
++#undef TF_DS_EXL3_GROUPED_ARGS
++
++namespace {
++template <int LO, int HI, int EPI>
++__device__ __forceinline__ void shape_body(const __half* X0, const __half* X1, const int64_t* TP0, const int64_t* TP1,
++                                                const int32_t* K2_0, const int32_t* K2_1, const int32_t* uids,
++                                                const int32_t* ucount, const int32_t* members, float* Z, int K, int N, int P,
++                                                int SK, int maxm, int slots, const tf_ds_exl3_decode_epi& ep) {
++    constexpr int W = 4, RR = 8;
++    __shared__ __attribute__((aligned(16))) uint32_t stage[W][8 * 4 * HI];
++    __shared__ __attribute__((aligned(16))) float red[W][RR][128];
++    __shared__ int rows_sh[16];
++    __shared__ int last_sh;
++    constexpr int MT = 1;
++    constexpr int NY = 40, NZ = 1;
++    const int lin = blockIdx.x + gridDim.x * (blockIdx.y + NY * blockIdx.z);
++    const int ur = lin / (NY * NZ), rem = lin % (NY * NZ);
++    const int nu = ucount[0];
++    if (ur >= nu) return;
++    const int u = nu - 1 - ur, by = rem % NY, bz = rem / NY;
++    const int mtile = bz % MT;
++    const int split = (bz / MT) % SK;
++    const int mat = bz / MT / SK;
++    const _Float16* X = reinterpret_cast<const _Float16*>(mat ? X1 : X0);
++    const int e = uids[u];
++    const uint32_t* T = reinterpret_cast<const uint32_t*>(mat ? TP1[e] : TP0[e]);
++    const int k2 = mat ? K2_1[e] : K2_0[e];
++    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int KT = K >> 4, NTILES = N >> 4;
++    const int* pick = reinterpret_cast<const int*>(ep.pick);
++
++    if (threadIdx.x < 16) {
++        const int m = mtile * 16 + threadIdx.x;
++        rows_sh[threadIdx.x] = member_p(m < maxm ? members[u * maxm + m] : -1, slots);
++    }
++    int cu = 0;                                             // EPI 1: the expert's member count (members are a prefix)
++    if constexpr (EPI == 1) cu = __syncthreads_count(threadIdx.x < maxm && members[u * maxm + threadIdx.x] >= 0);
++    else __syncthreads();
++    if (rows_sh[0] < 0) return;                             // members come first, so this tile is empty
++    if constexpr (EPI == 2) {
++        if (ep.ready) {                                     // the expert's Xd rows (the gate / up launch ran before)
++            const int epoch_v = *reinterpret_cast<const int*>(ep.epoch);
++            if (threadIdx.x == 0)
++                while (ld_acquire(reinterpret_cast<const int*>(ep.ready) + u) != epoch_v) __builtin_amdgcn_s_sleep(2);
++            __syncthreads();
++        }
++    }
++    // the tile's member rows (a prefix), each in the 1-row order: a row's outputs do not depend on who shares its expert;
++    // the rows' staging is the wave's first 128 floats of red, free until the reduction (its barrier)
++    const int nrows = __builtin_popcount((uint32_t)__ballot(lane < 16 && rows_sh[lane & 15] >= 0));
++    const int ra = rows_sh[min(lane >> 1, nrows - 1)];
++    const int per_split = KT / SK, per_warp = per_split / W;
++    const int kt0 = split * per_split + wave * per_warp;
++    const int nt0 = by * 8;
++    f32x8 acc[8];
++#pragma unroll
++    for (int t = 0; t < 8; ++t) acc[t] = (f32x8){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
++#define TF_DS_EXL3_CP(K2_)                                                                                              \
++    if (nrows == 1) strip_tiles_1row<K2_>(T + (size_t)nt0 * (4 * K2_), (int64_t)NTILES * (4 * K2_), kt0, per_warp, X + (size_t)rows_sh[0] * K, stage[wave], lane, acc); \
++    else strip_tiles_rows<K2_>(T + (size_t)nt0 * (4 * K2_), (int64_t)NTILES * (4 * K2_), kt0, per_warp, X + (size_t)ra * K, nrows, stage[wave], reinterpret_cast<uint4*>(&red[wave][0][0]), lane, acc)
++    TF_DS_EXL3_K2_SWITCH(k2, LO, HI, TF_DS_EXL3_CP)
++#undef TF_DS_EXL3_CP
++
++#pragma unroll
++    for (int hp = 0; hp < 2; ++hp) {
++        if (hp > 0 && rows_sh[8] < 0) break;
++        __syncthreads();                                    // red is reused by the second half
++#pragma unroll
++        for (int t = 0; t < 8; ++t)
++#pragma unroll
++            for (int i = 0; i < 4; ++i) red[wave][2 * i + (lane >> 4)][t * 16 + (lane & 15)] = acc[t][4 * hp + i];
++        __syncthreads();
++        if constexpr (EPI != 2) {
++            for (int idx = threadIdx.x; idx < RR * 128; idx += W * 32) {
++                const int row = idx >> 7, col = idx & 127;
++                const int r = rows_sh[row + RR * hp];
++                if (r < 0) continue;
++                float s = red[0][row][col];
++#pragma unroll
++                for (int w = 1; w < W; ++w) s += red[w][row][col];
++                Z[(((size_t)mat * SK + split) * P + r) * N + nt0 * 16 + col] = s;
++            }
++        } else {
++            const int n = by * 128 + 4 * lane;
++            const __half* svh_d = reinterpret_cast<const __half*>(ep.svh_d);
++            float* y = reinterpret_cast<float*>(ep.y);
++            const float* wts = reinterpret_cast<const float*>(ep.wts);
++            for (int row = wave; row < RR; row += W) {
++                const int p = rows_sh[row + RR * hp];
++                if (p < 0) continue;
++                float v[4];
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    float s = red[0][row][4 * lane + j];
++#pragma unroll
++                    for (int w = 1; w < W; ++w) s += red[w][row][4 * lane + j];
++                    v[j] = s;
++                }
++                fwht128(v, lane);
++                float* yo = y + (size_t)p * N + n;
++#pragma unroll
++                for (int j = 0; j < 4; ++j) yo[j] = v[j] * HAD_SCALE * __half2float(svh_d[(size_t)e * N + n + j]);
++                if (wts == nullptr) continue;
++                __threadfence();
++                const int r = p / slots;
++                int last = 0;
++                if (lane == 0) {
++                    int target = 0;
++                    for (int q = 0; q < slots; ++q) {
++                        const int pe = pick[r * slots + q];
++                        target += pe >= 0 && pe < ep.E;
++                    }
++                    int* c = reinterpret_cast<int*>(ep.cnt) + r * NY + by;
++                    const int before = atomicAdd(c, 1);
++                    last = before == target - 1;
++                    if (last) *c = 0;
++                }
++                last = __shfl(last, 0, 32);
++                if (!last) continue;
++                __threadfence();
++                float a4[4] = {0.f, 0.f, 0.f, 0.f};
++                for (int q = 0; q < slots; ++q) {
++                    const float w = wts[r * slots + q];
++                    const int pq = r * slots + q;
++                    const int pe = pick[pq];
++                    float yv[4] = {0.f, 0.f, 0.f, 0.f};
++                    if ((pe >= 0 && pe < ep.E) || ep.store_y)
++#pragma unroll
++                        for (int j = 0; j < 4; ++j) yv[j] = ld_cg(y + (size_t)pq * N + n + j);
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) a4[j] = fmaf(w, yv[j], a4[j]);
++                }
++                const float* add = reinterpret_cast<const float*>(ep.add);
++                float* out = reinterpret_cast<float*>(ep.out);
++#pragma unroll
++                for (int j = 0; j < 4; ++j) out[(size_t)r * N + n + j] = add ? a4[j] + add[(size_t)r * N + n + j] : a4[j];
++            }
++        }
++    }
++    if constexpr (EPI == 1) {
++        __threadfence();
++        __syncthreads();
++        if (threadIdx.x == 0) {
++            const int target = (NZ / MT) * ((cu + 15) / 16);      // mats x splits programs a live member tile
++            int* c = reinterpret_cast<int*>(ep.cnt) + u * NY + by;
++            const int before = atomicAdd(c, 1);
++            last_sh = before == target - 1;
++            if (last_sh) *c = 0;
++        }
++        __syncthreads();
++        if (!last_sh) return;
++        __threadfence();
++        const int n = by * 128 + 4 * lane;
++        for (int m = wave; m < cu; m += W) {
++            const int p = member_p(members[u * maxm + m], slots);
++            float gv[4], uv[4];
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                float sg = 0.f, su = 0.f;
++                for (int s = 0; s < SK; ++s) {
++                    sg += ld_cg(Z + ((size_t)(0 * SK + s) * P + p) * N + n + j);
++                    su += ld_cg(Z + ((size_t)(1 * SK + s) * P + p) * N + n + j);
++                }
++                gv[j] = sg;
++                uv[j] = su;
++            }
++            gateup_act(gv, uv, lane, reinterpret_cast<const __half*>(ep.svh_g), reinterpret_cast<const __half*>(ep.svh_u),
++                       reinterpret_cast<const __half*>(ep.suh_d), e, N, n, ep.limit, ep.act_mode,
++                       reinterpret_cast<__half*>(ep.xd) + (size_t)p * N + n);
++        }
++        if (ep.ready) {
++            // the expert's last column block publishes its rows to down's programs (they wait on ready[place])
++            __threadfence();
++            __syncthreads();
++            int* ready_cnt = reinterpret_cast<int*>(ep.ready_cnt);
++            if (threadIdx.x == 0) last_sh = atomicAdd(ready_cnt + u, 1) == NY - 1;
++            __syncthreads();
++            if (threadIdx.x == 0 && last_sh) {
++                ready_cnt[u] = 0;
++                __threadfence();
++                st_release(reinterpret_cast<int*>(ep.ready) + u, *reinterpret_cast<const int*>(ep.epoch));
++            }
++        }
++    }
++}
++
++}
++#define TF_DS_EXL3_GROUPED_ARGS                                                                                         \
++    const __half *X0, const __half *X1, const int64_t *TP0, const int64_t *TP1, const int32_t *K2_0, const int32_t *K2_1, \
++        const int32_t *uids, const int32_t *ucount, const int32_t *members, float *Z, int32_t K, int32_t N, int32_t P
++    extern "C" __global__ void __launch_bounds__(128) tf_ds_down_shape(          
++        TF_DS_EXL3_GROUPED_ARGS, int32_t SK, int32_t maxm, int32_t slots, tf_ds_exl3_decode_epi ep) {                   
++        shape_body<2, 10, 2>(X0, X1, TP0, TP1, K2_0, K2_1, uids, ucount, members, Z, 1152, 5120, P, 1, maxm, 7, ep); 
++    }
++
++#undef TF_DS_EXL3_GROUPED_ARGS
++extern "C" __global__ void __launch_bounds__(256) tf_ds_q_short(tf_ds_exl3_gargs args) {
++    constexpr int K2=10, WK=8, MODE=2;
++    constexpr int TW = 4 * K2;
++    extern __shared__ __attribute__((aligned(16))) float red[];   // WK * min(M, 8) * 128 floats (the launcher's)
++    __shared__ __attribute__((aligned(16))) uint32_t stage[WK][8 * TW];
++    __shared__ int last_sh;
++    const int M = args.M, RH = M; __builtin_assume(M>=1 && M<=8);
++    int li = 0;
++#pragma unroll
++    for (int q = 1; q < TF_DS_EXL3_GMAX; ++q)
++        if (q < args.n && (int)blockIdx.x >= args.l[q].first) li = q;
++    const tf_ds_exl3_glayer& L = args.l[li];
++    const _Float16* xh = reinterpret_cast<const _Float16*>(L.xh);
++    float* Z = reinterpret_cast<float*>(L.Z);
++    int* counters = reinterpret_cast<int*>(L.counters);
++    const int K = L.K, N = L.N, SK = MODE==2 ? (WK==8?1:(L.SK==2?2:8)) : L.SK;
++    const int NB = N >> 7;
++    const int b = (int)blockIdx.x - L.first;
++    const int nb = b % NB, split = b / NB;
++    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int per_warp = (K >> 4) / SK / WK;
++    const int kt0 = split * (per_warp * WK) + wave * per_warp;
++    const uint32_t* tiles = reinterpret_cast<const uint32_t*>(L.T) + nb * L.stride_nb;
++    const int col0 = nb * 128;
++#if !defined(EXL3_WIDE) || EXL3_WIDE
++    if (M >= EXL3_WIDE_MIN) {
++        glinear_wide<K2, WK>(args, L, red, stage[wave], &last_sh);
++        return;
++    }
++#endif
++
++    for (int m0 = 0, pass = 0; m0 < M; m0 += 16, ++pass) {
++        const int R = min(16, M - m0);
++        f32x8 acc[8];
++#pragma unroll
++        for (int t = 0; t < 8; ++t) acc[t] = (f32x8){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
++        // every row in the 1-row order (row invariance: a row's outputs do not depend on M); the rows' staging is the
++        // wave's first 128 floats of red, free until the pass's reduction (its barrier)
++        if (R == 1) {
++            strip_tiles_1row<K2>(tiles, L.stride_k, kt0, per_warp, xh + (size_t)m0 * L.ldx, stage[wave], lane, acc);
++        } else {
++            const int ar = m0 + min(lane >> 1, R - 1);
++            strip_rows_part<K2,8,8,0>(tiles, L.stride_k, kt0, per_warp, xh + (size_t)ar * L.ldx, R, stage[wave],
++                                 reinterpret_cast<uint4*>(red + wave * 128), lane, acc);
++        }
++
++#pragma unroll
++        for (int hp = 0; hp < 1; ++hp) {
++            const int rlo = 8 * hp;
++            if (rlo >= R) break;
++            const int rn = min(R - rlo, 8);
++            __syncthreads();                                    // red is reused by every half and pass
++#pragma unroll
++            for (int t = 0; t < 8; ++t)
++#pragma unroll
++                for (int i = 0; i < 4; ++i) {
++                    const int rr = 2 * i + (lane >> 4);
++                    if (rr < RH) red[(wave * RH + rr) * 128 + t * 16 + (lane & 15)] = acc[t][4 * hp + i];
++                }
++            __syncthreads();
++            if (SK == 1) {
++                for (int r = wave; r < rn; r += WK) {
++                    float v[4];
++                    const float4 u = *reinterpret_cast<const float4*>(red + r * 128 + 4 * lane);
++                    v[0] = u.x; v[1] = u.y; v[2] = u.z; v[3] = u.w;
++#pragma unroll
++                    for (int w = 1; w < WK; ++w) {
++                        const float4 q = *reinterpret_cast<const float4*>(red + (w * RH + r) * 128 + 4 * lane);
++                        v[0] += q.x; v[1] += q.y; v[2] += q.z; v[3] += q.w;
++                    }
++                    finish_store(L, v, lane, (size_t)(m0 + rlo + r), col0);
++                }
++            } else {
++                for (int idx = threadIdx.x; idx < rn * 32; idx += WK * 32) {
++                    const int r = idx >> 5, c = 4 * (idx & 31);
++                    float4 s = *reinterpret_cast<const float4*>(red + r * 128 + c);
++#pragma unroll
++                    for (int w = 1; w < WK; ++w) {
++                        const float4 q = *reinterpret_cast<const float4*>(red + (w * RH + r) * 128 + c);
++                        s.x += q.x; s.y += q.y; s.z += q.z; s.w += q.w;
++                    }
++                    *reinterpret_cast<float4*>(Z + ((size_t)split * M + m0 + rlo + r) * N + col0 + c) = s;
++                }
++            }
++        }
++        if (SK > 1) {
++            __threadfence();
++            __syncthreads();
++            if (threadIdx.x == 0) last_sh = atomicAdd(counters + pass * NB + nb, 1) == SK - 1;
++            __syncthreads();
++            if (last_sh) {
++                __threadfence();
++                for (int r = wave; r < R; r += WK) {
++                    const size_t at = ((size_t)m0 + r) * N + col0 + 4 * lane;
++                    float v[4];
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) v[j] = ld_cg(Z + at + j);
++                    for (int q = 1; q < SK; ++q)
++#pragma unroll
++                        for (int j = 0; j < 4; ++j) v[j] += ld_cg(Z + (size_t)q * M * N + at + j);
++                    finish_store(L, v, lane, (size_t)m0 + r, col0);
++                }
++                if (threadIdx.x == 0) counters[pass * NB + nb] = 0;   // every program of the block has arrived
++            }
++        }
++        __syncthreads();                                        // red is reused in the next pass
++    }
++}
+diff --git a/zig/kernels/hip/dsv41/exl3_pf.hip b/zig/kernels/hip/dsv41/exl3_pf.hip
+index 1358659..fb5ca4b 100644
+--- a/zig/kernels/hip/dsv41/exl3_pf.hip
++++ b/zig/kernels/hip/dsv41/exl3_pf.hip
+@@ -10,7 +10,7 @@
+  * * svh_d); combine sums each row's slots in slot order as an fma chain of wts * z from 0. No split K, no atomics in
+  * the sums: deterministic. Numerics: exl3.experts_grouped.
+  *
+- * Changes against pf_moe.hip: the engine form only (no TfDsExl3MoeArgs entries, no host launchers: the engine launches
++ * Changes against pf_moe.hip: half-bit K2 templates and the engine form (no TfDsExl3MoeArgs entries, no host launchers: the engine launches
+  * the symbols with pf_abi.h's grids); abi.h's struct in place of TfDsExl3PfMoeArgs (same layout, lower-case names);
+  * w_core.cuh's helpers inlined. Compiled with the kit's flags (-ffp-contract=off, IEEE denormals), not w-pf's. */
+ #include <hip/hip_runtime.h>
+@@ -156,7 +156,7 @@ __device__ __forceinline__ uint32_t mul1_prod(uint32_t w)
+ #endif
+ }
+ 
+-// r = the 32 stream bits starting at the first value's state: w0 = r[31:16], w1 = r[31-K:16-K]. PF_PK16: each product
++// r = the 32 stream bits starting at the first value's state: w0 = r[31:16], w1 = r[31-D:16-D]. PF_PK16: each product
+ // w * 0x83DCD12D mod 2^32 as w * 0xD12D + ((w * 0x83DC) mod 2^16) << 16 with full-rate 16-bit multiplies (v_mul_lo_u32
+ // is quarter rate): v_pk_mul_lo_u16 by 0x83DC0000 gives the second term (low lane times 0), v_mad_u32_u16 adds the
+ // first; w0 read as r's high half (op_sel), so no shift. The same 32-bit products, so the same bits.
+@@ -178,15 +178,17 @@ __device__ __forceinline__ uint32_t mul1_lo(uint32_t w)    // (w[15:0] * 0x83DCD
+     return p;
+ }
+ 
+-template <int K>
++template <int K2>
+ __device__ __forceinline__ uint32_t dec_pair(uint32_t r)
+ {
++    // Even p ends at floor((p+1)*K2/2); the next state is ceil(K2/2) bits later.
++    constexpr int D = (K2 + 1) / 2;
+ #if PF_PK16
+     const uint32_t s0 = __builtin_amdgcn_sad_u8(mul1_hi(r), 0u, 0x64006400u);
+-    const uint32_t s = __builtin_amdgcn_sad_hi_u8(mul1_lo(__builtin_amdgcn_alignbit(r, r, 16 - K)), 0u, s0);
++    const uint32_t s = __builtin_amdgcn_sad_hi_u8(mul1_lo(__builtin_amdgcn_alignbit(r, r, 16 - D)), 0u, s0);
+ #else
+     const uint32_t s0 = __builtin_amdgcn_sad_u8(mul1_prod(r >> 16), 0u, 0x64006400u);
+-    const uint32_t s = __builtin_amdgcn_sad_hi_u8(mul1_prod(__builtin_amdgcn_ubfe(r, 16 - K, 16)), 0u, s0);
++    const uint32_t s = __builtin_amdgcn_sad_hi_u8(mul1_prod(__builtin_amdgcn_ubfe(r, 16 - D, 16)), 0u, s0);
+ #endif
+     h2 hv = __builtin_bit_cast(h2, s);   // bitcast-ok: u32 to the whole fp16x2, no lane taken
+     hv = __builtin_elementwise_fma(hv, __builtin_bit_cast(h2, 0x1eee1eeeu), __builtin_bit_cast(h2, 0xc931c931u));   // bitcast-ok: constants to the whole fp16x2
+@@ -194,21 +196,21 @@ __device__ __forceinline__ uint32_t dec_pair(uint32_t r)
+ }
+ 
+ // Per lane (column c = lane & 15, k half h = lane >> 4): the 4 pairs p0 = 32(c%8) + 8q + 4(c/8) + 2h
+-// (rows 8h + 2q, +1 of column c). Window of pair q starts at stream bit b (mod 256K); with the tile
++// (rows 8h + 2q, +1 of column c). Window of pair q starts at stream bit b (mod 128*K2); with the tile
+ // staged as S[0..TW-1] = words, S[TW] = word 0 (tail-biting), r = alignbit(S[j], S[j+1], sh).
+-template <int K>
++template <int K2>
+ struct LaneDec
+ {
+     int j[4], sh[4];
+     __device__ __forceinline__ explicit LaneDec(int lane)
+     {
+-        constexpr int TB = 256 * K;
++        constexpr int TB = 128 * K2;
+         const int col = lane & 15, h = lane >> 4;
+         #pragma unroll
+         for (int q = 0; q < 4; ++q)
+         {
+             const int p0 = 32 * (col & 7) + 8 * q + 4 * (col >> 3) + 2 * h;
+-            int b = ((p0 + 1) * K - 16 + TB) % TB;
++            int b = ((p0 + 1) * K2 / 2 - 16 + TB) % TB;
+             if (b == 0) b = TB;
+             j[q] = (b - 1) >> 5;
+             sh[q] = 32 - (b - 32 * j[q]);
+@@ -222,10 +224,10 @@ struct LaneDec
+ typedef _Float16 BSlot[2][2][16][8];
+ 
+ // Raw words of two adjacent tiles (2 TW contiguous words), lane-strided registers
+-template <int K>
++template <int K2>
+ struct Raw2
+ {
+-    static constexpr int TW = 8 * K, NW = 2 * TW, NL = (NW + 31) / 32;
++    static constexpr int TW = 4 * K2, NW = 2 * TW, NL = (NW + 31) / 32;
+     uint32_t w[NL];
+     __device__ __forceinline__ void load(const AS1 uint32_t* p, int lane)
+     {
+@@ -255,26 +257,26 @@ struct Raw2
+ 
+ // Decode, split so the LDS reads can be issued before the WMMAs of the previous k-tile and the
+ // arithmetic done after them
+-template <int K>
++template <int K2>
+ struct Words
+ {
+     uint32_t w[2][4][2];
+-    __device__ __forceinline__ void read(const uint32_t* st, const LaneDec<K>& d)
++    __device__ __forceinline__ void read(const uint32_t* st, const LaneDec<K2>& d)
+     {
+-        constexpr int TW = 8 * K;
++        constexpr int TW = 4 * K2;
+         #pragma unroll
+         for (int t = 0; t < 2; ++t)
+             #pragma unroll
+             for (int q = 0; q < 4; ++q) { w[t][q][0] = st[t * (TW + 1) + d.j[q]]; w[t][q][1] = st[t * (TW + 1) + d.j[q] + 1]; }
+     }
+-    __device__ __forceinline__ void decode_store(const LaneDec<K>& d, BSlot& bd, int lane) const
++    __device__ __forceinline__ void decode_store(const LaneDec<K2>& d, BSlot& bd, int lane) const
+     {
+         #pragma unroll
+         for (int t = 0; t < 2; ++t)
+         {
+             uint32_t v[4];
+             #pragma unroll
+-            for (int q = 0; q < 4; ++q) v[q] = dec_pair<K>(__builtin_amdgcn_alignbit(w[t][q][0], w[t][q][1], d.sh[q]));
++            for (int q = 0; q < 4; ++q) v[q] = dec_pair<K2>(__builtin_amdgcn_alignbit(w[t][q][0], w[t][q][1], d.sh[q]));
+             *reinterpret_cast<u32x4*>(&bd[t][lane >> 4][lane & 15][0]) = (u32x4) {v[0], v[1], v[2], v[3]};
+         }
+     }
+@@ -328,7 +330,7 @@ struct AChunk
+ // the end are clamped (re-read the last k-tile / chunk) and their decodes land unused, so the
+ // steady-state loop has no branches. as: [2][NP][NMAX][AW]; aproj: the projection this wave
+ // multiplies; RB live row blocks. KT % 4 == 0, KC in {2, 4}.
+-template <int K, int NP, int RB, int NM>
++template <int K2, int NP, int RB, int NM>
+ __device__ __forceinline__ void kloop(const AS1 uint32_t* wbase, size_t kstride, int KT, const AS1 _Float16* abase, const AS1 _Float16* abase1, int ald, int n,
+                                       _Float16* as, int aproj, uint32_t* st, BSlot& bd, f32x8 (&acc)[2][NM / 16], int tid)
+ {
+@@ -336,10 +338,10 @@ __device__ __forceinline__ void kloop(const AS1 uint32_t* wbase, size_t kstride,
+     constexpr int KC = kc_of<NM>(), AW = aw_of<NM>();
+     static_assert(KC == 2 || KC == 4, "the 4-k-tile unrolled loop needs KC to divide 4");
+     const int lane = tid & 31, col = lane & 15;
+-    const LaneDec<K> ld(lane);
++    const LaneDec<K2> ld(lane);
+     const int NCH = KT / KC;
+     constexpr size_t BUF = (size_t) NP * NMAX * AW;
+-    Raw2<K> R[4];
++    Raw2<K2> R[4];
+     AChunk<NP, NM, (RB * 16 < NM ? RB * 16 : NM)> A;
+     #pragma unroll
+     for (int v = 0; v < 4; ++v) R[v].load(wbase + (size_t) v * kstride, lane);
+@@ -348,7 +350,7 @@ __device__ __forceinline__ void kloop(const AS1 uint32_t* wbase, size_t kstride,
+         R[0].stage(st, lane);
+         R[0].load(wbase + (size_t) min(4, KT - 1) * kstride, lane);
+         __builtin_amdgcn_wave_barrier();
+-        Words<K> w0;
++        Words<K2> w0;
+         w0.read(st, ld);
+         w0.decode_store(ld, bd, lane);
+     }
+@@ -365,7 +367,7 @@ __device__ __forceinline__ void kloop(const AS1 uint32_t* wbase, size_t kstride,
+             R[(v + 1) & 3].load(wbase + (size_t) min(kt + 5, KT - 1) * kstride, lane);
+             const f16x16 b0 = load_b(bd, 0, col), b1 = load_b(bd, 1, col);
+             const _Float16* arow = as + (c & 1) * BUF + ((size_t) aproj * NMAX + col) * AW + (v % KC) * 16;
+-            Words<K> wn;
++            Words<K2> wn;
+             if constexpr (RB <= 4)
+             {
+                 f16x16 af[RB];
+@@ -410,13 +412,13 @@ __device__ __forceinline__ void kloop(const AS1 uint32_t* wbase, size_t kstride,
+     }
+ }
+ 
+-template <int K, int NP, int NM>
++template <int K2, int NP, int NM>
+ __device__ __forceinline__ void kloop_rb(int RB, const AS1 uint32_t* wbase, size_t kstride, int KT, const AS1 _Float16* abase, const AS1 _Float16* abase1, int ald, int n,
+                                          _Float16* as, int aproj, uint32_t* st, BSlot& bd, f32x8 (&acc)[2][NM / 16], int tid)
+ {
+-#define KL(R_) case R_: kloop<K, NP, R_, NM>(wbase, kstride, KT, abase, abase1, ald, n, as, aproj, st, bd, acc, tid); break;
+-    if constexpr (NM == 64) { switch (RB) { KL(1) KL(2) KL(3) default: kloop<K, NP, 4, NM>(wbase, kstride, KT, abase, abase1, ald, n, as, aproj, st, bd, acc, tid); } }
+-    else { switch (RB) { KL(1) KL(2) KL(3) KL(4) KL(5) KL(6) KL(7) default: kloop<K, NP, 8, NM>(wbase, kstride, KT, abase, abase1, ald, n, as, aproj, st, bd, acc, tid); } }
++#define KL(R_) case R_: kloop<K2, NP, R_, NM>(wbase, kstride, KT, abase, abase1, ald, n, as, aproj, st, bd, acc, tid); break;
++    if constexpr (NM == 64) { switch (RB) { KL(1) KL(2) KL(3) default: kloop<K2, NP, 4, NM>(wbase, kstride, KT, abase, abase1, ald, n, as, aproj, st, bd, acc, tid); } }
++    else { switch (RB) { KL(1) KL(2) KL(3) KL(4) KL(5) KL(6) KL(7) default: kloop<K2, NP, 8, NM>(wbase, kstride, KT, abase, abase1, ald, n, as, aproj, st, bd, acc, tid); } }
+ #undef KL
+ }
+ 
+@@ -445,17 +447,17 @@ __device__ __forceinline__ f16x16 load_afrag_g(const AS1 _Float16* p)   // 16 ha
+     return a;
+ }
+ 
+-template <int K, int RB, int NM>
++template <int K2, int RB, int NM>
+ __device__ __forceinline__ void kloop_g(const AS1 uint32_t* wbase, size_t kstride, int KT, const AS1 _Float16* arows, int ald, int n,
+                                         uint32_t* st, BSlot& bd, f32x8 (&acc)[2][NM / 16], int lane)
+ {
+     constexpr int D = PF_GAD;
+     const int col = lane & 15;
+-    const LaneDec<K> ld(lane);
++    const LaneDec<K2> ld(lane);
+     uint32_t ao[RB];   // this lane's row of each row block (rows past n repeat row n - 1: their outputs are dropped)
+     #pragma unroll
+     for (int rb = 0; rb < RB; ++rb) { const int r = rb * 16 + col; ao[rb] = (uint32_t) ((r < n ? r : n - 1) * ald); }
+-    Raw2<K> R[4];
++    Raw2<K2> R[4];
+     #pragma unroll
+     for (int v = 0; v < 4; ++v) R[v].load(wbase + (size_t) v * kstride, lane);
+     f16x16 af[D + 1][RB];
+@@ -467,7 +469,7 @@ __device__ __forceinline__ void kloop_g(const AS1 uint32_t* wbase, size_t kstrid
+         R[0].stage(st, lane);
+         R[0].load(wbase + (size_t) min(4, KT - 1) * kstride, lane);
+         __builtin_amdgcn_wave_barrier();
+-        Words<K> w0;
++        Words<K2> w0;
+         w0.read(st, ld);
+         w0.decode_store(ld, bd, lane);
+     }
+@@ -483,7 +485,7 @@ __device__ __forceinline__ void kloop_g(const AS1 uint32_t* wbase, size_t kstrid
+             #pragma unroll
+             for (int rb = 0; rb < RB; ++rb) af[(v + D) % (D + 1)][rb] = load_afrag_g(arows + ao[rb] + min(kt + D, KT - 1) * 16);
+             __builtin_amdgcn_wave_barrier();
+-            Words<K> wn;
++            Words<K2> wn;
+             wn.read(st, ld);
+             #pragma unroll
+             for (int rb = 0; rb < RB; ++rb)
+@@ -497,17 +499,17 @@ __device__ __forceinline__ void kloop_g(const AS1 uint32_t* wbase, size_t kstrid
+     }
+ }
+ 
+-template <int K, int NM>
++template <int K2, int NM>
+ __device__ __forceinline__ void kloop_grb(int RB, const AS1 uint32_t* wbase, size_t kstride, int KT, const AS1 _Float16* arows, int ald, int n,
+                                           uint32_t* st, BSlot& bd, f32x8 (&acc)[2][NM / 16], int lane)
+ {
+-#define KL(R_) case R_: kloop_g<K, R_, NM>(wbase, kstride, KT, arows, ald, n, st, bd, acc, lane); break;
+-    if constexpr (NM == 64) { switch (RB) { KL(1) KL(2) KL(3) default: kloop_g<K, 4, NM>(wbase, kstride, KT, arows, ald, n, st, bd, acc, lane); } }
+-    else { switch (RB) { KL(1) KL(2) KL(3) KL(4) KL(5) KL(6) KL(7) default: kloop_g<K, 8, NM>(wbase, kstride, KT, arows, ald, n, st, bd, acc, lane); } }
++#define KL(R_) case R_: kloop_g<K2, R_, NM>(wbase, kstride, KT, arows, ald, n, st, bd, acc, lane); break;
++    if constexpr (NM == 64) { switch (RB) { KL(1) KL(2) KL(3) default: kloop_g<K2, 4, NM>(wbase, kstride, KT, arows, ald, n, st, bd, acc, lane); } }
++    else { switch (RB) { KL(1) KL(2) KL(3) KL(4) KL(5) KL(6) KL(7) default: kloop_g<K2, 8, NM>(wbase, kstride, KT, arows, ald, n, st, bd, acc, lane); } }
+ #undef KL
+ }
+ 
+-// PF_RAWREG (default on, K <= 5): each lane decodes the 8 consecutive stream values 8 l .. 8 l + 7 of a tile (four
++// PF_RAWREG (default on, K2 <= 10): each lane decodes the 8 consecutive stream values 8 l .. 8 l + 7 of a tile (four
+ // pairs: tile format value p at row 2 (l % 4) + (j & 1) + 8 ((j >> 1) & 1), column l / 4 + 8 (j >> 2), l = p / 8,
+ // j = p % 8) from the 3 words holding their windows, loaded straight into registers a few k tiles ahead (wave-uniform
+ // base + per-lane word offset): no raw-word staging in LDS. The pairs are stored as 4-byte halves into the same B slot
+@@ -518,17 +520,17 @@ __device__ __forceinline__ void kloop_grb(int RB, const AS1 uint32_t* wbase, siz
+ #ifndef PF_RAWREG_DOWN
+ #define PF_RAWREG_DOWN 0   // measured: down's VGPRs rise 188 -> 219 (8 -> 6 waves a SIMD), 10% slower
+ #endif
+-template <int K>
++template <int K2>
+ struct LaneRaw
+ {
+-    static constexpr int TW = 8 * K, TB = 256 * K;
++    static constexpr int TW = 4 * K2, TB = 128 * K2;
+     uint32_t w[3];       // word offsets in the tile (mod TW)
+     int sh;              // the window's alignbit shift
+     int row2, colA;      // B slot halves 2 (l % 4), column l / 4
+     __device__ __forceinline__ explicit LaneRaw(int lane)
+     {
+-        // the 64-bit window starting at stream bit (8 l + 1) K - 16 (tail-biting): words j .. j + 2, j's bit 32 - sh first
+-        int b = ((8 * lane + 1) * K - 16 + TB) % TB;
++        // the 64-bit window starting at stream bit (8 l + 1) K2 / 2 - 16 (tail-biting): words j .. j + 2, j's bit 32 - sh first
++        int b = ((8 * lane + 1) * K2 / 2 - 16 + TB) % TB;
+         if (b == 0) b = TB;
+         const int j = (b - 1) >> 5;
+         sh = 32 - (b - 32 * j);
+@@ -539,40 +541,44 @@ struct LaneRaw
+     }
+ };
+ 
+-// Two adjacent tiles' 3 words a lane, in registers
+-template <int K>
++// Two adjacent tiles in registers. GU64 at 3 bits starts at bit (24*lane-13) mod 32
++// = 19, 11, 3 or 27. Eight states need only 16 + 7*3 = 37 bits, so even
++// the latest ends at bit 63. Zero-fill the unused suffix instead of loading word 3.
++template <int K2, bool TwoWords = false>
+ struct RawReg
+ {
+-    uint32_t v[2][3];
+-    __device__ __forceinline__ void load(const AS1 uint32_t* p, const LaneRaw<K>& lr)
++    static_assert(!TwoWords || K2 == 6, "two-word windows require 3-bit weights");
++    static constexpr int WordsPerTile = TwoWords ? 2 : 3;
++    uint32_t v[2][WordsPerTile];
++    __device__ __forceinline__ void load(const AS1 uint32_t* p, const LaneRaw<K2>& lr)
+     {
+-        constexpr int TW = 8 * K;
++        constexpr int TW = 4 * K2;
+         #pragma unroll
+         for (int t = 0; t < 2; ++t)
+             #pragma unroll
+-            for (int i = 0; i < 3; ++i) v[t][i] = __builtin_nontemporal_load(p + t * TW + lr.w[i]);
++            for (int i = 0; i < WordsPerTile; ++i) v[t][i] = __builtin_nontemporal_load(p + t * TW + lr.w[i]);
+     }
+     // decode both tiles into the wave's B slot
+-    __device__ __forceinline__ void decode_store(const LaneRaw<K>& lr, BSlot& bd) const
++    __device__ __forceinline__ void decode_store(const LaneRaw<K2>& lr, BSlot& bd) const
+     {
+-        static_assert(6 * K + 32 <= 64, "PF_RAWREG: four pairs' windows within 64 bits");
++        static_assert(3 * K2 + 32 <= 64, "PF_RAWREG: four pairs' windows within 64 bits");
+         #pragma unroll
+         for (int t = 0; t < 2; ++t)
+         {
+             const uint32_t lo = __builtin_amdgcn_alignbit(v[t][0], v[t][1], lr.sh);
+-            const uint32_t hi = __builtin_amdgcn_alignbit(v[t][1], v[t][2], lr.sh);
++            const uint32_t hi = __builtin_amdgcn_alignbit(v[t][1], TwoWords ? 0u : v[t][2], lr.sh);
+             uint32_t r[4];
+             r[0] = lo;
+             #pragma unroll
+-            for (int k = 1; k < 4; ++k) r[k] = __builtin_amdgcn_alignbit(lo, hi, 32 - 2 * k * K);
++            for (int k = 1; k < 4; ++k) r[k] = __builtin_amdgcn_alignbit(lo, hi, 32 - k * K2);
+             #pragma unroll
+             for (int k = 0; k < 4; ++k)
+-                *reinterpret_cast<uint32_t*>(&bd[t][k & 1][lr.colA + 8 * (k >> 1)][lr.row2]) = dec_pair<K>(r[k]);
++                *reinterpret_cast<uint32_t*>(&bd[t][k & 1][lr.colA + 8 * (k >> 1)][lr.row2]) = dec_pair<K2>(r[k]);
+         }
+     }
+ };
+ 
+-template <int K, int NP, int RB, int NM>
++template <int K2, int NP, int RB, int NM>
+ __device__ __forceinline__ void kloop3(const AS1 uint32_t* wbase, size_t kstride, int KT, const AS1 _Float16* abase, const AS1 _Float16* abase1, int ald, int n,
+                                        _Float16* as, int aproj, BSlot& bd, f32x8 (&acc)[2][NM / 16], int tid)
+ {
+@@ -581,10 +587,10 @@ __device__ __forceinline__ void kloop3(const AS1 uint32_t* wbase, size_t kstride
+     static_assert(KC == 2 || KC == 4, "the 4-k-tile unrolled loop needs KC to divide 4");
+     static_assert(RB <= 4, "kloop3: up to 4 row blocks");
+     const int lane = tid & 31, col = lane & 15;
+-    const LaneRaw<K> lr(lane);
++    const LaneRaw<K2> lr(lane);
+     const int NCH = KT / KC;
+     constexpr size_t BUF = (size_t) NP * NMAX * AW;
+-    RawReg<K> R[4];
++    RawReg<K2, K2 == 6> R[4];
+     AChunk<NP, NM, (RB * 16 < NM ? RB * 16 : NM)> A;
+     #pragma unroll
+     for (int v = 0; v < 4; ++v) R[v].load(wbase + (size_t) v * kstride, lr);
+@@ -623,17 +629,17 @@ __device__ __forceinline__ void kloop3(const AS1 uint32_t* wbase, size_t kstride
+     }
+ }
+ 
+-template <int K, int RB, int NM>
++template <int K2, int RB, int NM>
+ __device__ __forceinline__ void kloop_g3(const AS1 uint32_t* wbase, size_t kstride, int KT, const AS1 _Float16* arows, int ald, int n,
+                                          BSlot& bd, f32x8 (&acc)[2][NM / 16], int lane)
+ {
+     constexpr int D = PF_GAD;
+     const int col = lane & 15;
+-    const LaneRaw<K> lr(lane);
++    const LaneRaw<K2> lr(lane);
+     uint32_t ao[RB];
+     #pragma unroll
+     for (int rb = 0; rb < RB; ++rb) { const int r = rb * 16 + col; ao[rb] = (uint32_t) ((r < n ? r : n - 1) * ald); }
+-    RawReg<K> R[4];
++    RawReg<K2> R[4];
+     #pragma unroll
+     for (int v = 0; v < 4; ++v) R[v].load(wbase + (size_t) v * kstride, lr);
+     f16x16 af[D + 1][RB];
+@@ -669,14 +675,14 @@ __device__ __forceinline__ void kloop_g3(const AS1 uint32_t* wbase, size_t kstri
+ // 2(w&3), 2(w&3)+1 of the strip for every row of the job. Epilogue per row block: H128 * svh on
+ // gate and up, DeepSeek SwiGLU with clamps, routing weight (table form only), down's suh, down's
+ // input H128 -> act.
+-template <int K, int NM>
++template <int K2, int NM>
+ __device__ void gu_body(const MoeView& a)
+ {
+-    constexpr int TW = 8 * K, NMAX = NM, RBM = NM / 16;
++    constexpr int TW = 4 * K2, NMAX = NM, RBM = NM / 16;
+     constexpr int AS_B = PF_GA_GU ? 0 : 2 * 2 * NMAX * aw_of<NM>() * 2, CZ_B = 2 * 16 * CZW * 4;
+     __shared__ __attribute__((aligned(16))) unsigned char smem[AS_B > CZ_B ? AS_B : CZ_B];
+     __shared__ __attribute__((aligned(16))) BSlot bds[8];
+-    __shared__ __attribute__((aligned(16))) uint32_t sts[8][Raw2<K>::ST_W];
++    __shared__ __attribute__((aligned(16))) uint32_t sts[8][Raw2<K2>::ST_W];
+     __shared__ int s_asg[NMAX];
+     float (*cz)[16][CZW] = reinterpret_cast<float (*)[16][CZW]>(smem);   // [proj][row][col]
+ 
+@@ -685,7 +691,7 @@ __device__ void gu_body(const MoeView& a)
+     const int job = (int) blockIdx.x / strips, strip = (int) blockIdx.x % strips;
+     const Job jb = load_job(a, job);
+     if (jb.n == 0) return;
+-    if (a.k2g && gp<const int>(a.k2g)[jb.e] != 2 * K) return;   // another launch's bits
++    if (a.k2g && gp<const int>(a.k2g)[jb.e] != K2) return;   // another launch's bits
+     const int n = jb.n, RB = (n + 15) >> 4;
+     const Ex ep = expert(a, jb.e);
+     if (tid < NMAX) s_asg[tid] = tid < n ? gp<const int>(a.order)[jb.first + tid] : -1;
+@@ -700,20 +706,20 @@ __device__ void gu_body(const MoeView& a)
+     for (int t = 0; t < 2; ++t)
+         #pragma unroll
+         for (int rb = 0; rb < RBM; ++rb) acc[t][rb] = (f32x8) {0, 0, 0, 0, 0, 0, 0, 0};
+-    if constexpr (PF_RAWREG && K <= 5 && NM == 64 && !PF_GA_GU)
++    if constexpr (PF_RAWREG && K2 <= 10 && NM == 64 && !PF_GA_GU)
+     {
+         switch (RB)
+         {
+-            case 1: kloop3<K, 2, 1, NM>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid); break;
+-            case 2: kloop3<K, 2, 2, NM>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid); break;
+-            case 3: kloop3<K, 2, 3, NM>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid); break;
+-            default: kloop3<K, 2, 4, NM>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid);
++            case 1: kloop3<K2, 2, 1, NM>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid); break;
++            case 2: kloop3<K2, 2, 2, NM>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid); break;
++            case 3: kloop3<K2, 2, 3, NM>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid); break;
++            default: kloop3<K2, 2, 4, NM>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid);
+         }
+     }
+     else if constexpr (PF_GA_GU)
+-        kloop_grb<K, NM>(RB, wbase, (size_t) NT * TW, KT, m ? xu : xg, (int) a.xld, n, sts[wave], bds[wave], acc, lane);
++        kloop_grb<K2, NM>(RB, wbase, (size_t) NT * TW, KT, m ? xu : xg, (int) a.xld, n, sts[wave], bds[wave], acc, lane);
+     else
+-        kloop_rb<K, 2, NM>(RB, wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, sts[wave], bds[wave], acc, tid);
++        kloop_rb<K2, 2, NM>(RB, wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, sts[wave], bds[wave], acc, tid);
+     if constexpr (PF_GA_GU) lds_barrier();   // the epilogue's first LDS writes follow every wave's s_asg read
+ 
+     // Epilogue, one row block at a time through LDS (aliases the A buffers; kloop ends on a barrier)
+@@ -762,15 +768,15 @@ __device__ void gu_body(const MoeView& a)
+ // Down: block = (job, pair of 128-column strips of H). Wave w owns column tiles 2w, 2w+1 of the
+ // pair (strip pair*2 + w/4). A = act rows of the job (sorted positions). Epilogue: H128 * svh into
+ // ypart[assignment] (fp32).
+-template <int K, int NM>
++template <int K2, int NM>
+ __device__ void down_body(const MoeView& a)
+ {
+-    constexpr int TW = 8 * K, NMAX = NM, RBM = NM / 16;
++    constexpr int TW = 4 * K2, NMAX = NM, RBM = NM / 16;
+     constexpr bool GA = PF_GA_DOWN && NM == 64;   // 128-row jobs keep the LDS staging (global A spills there)
+     constexpr int AS_B = GA ? 0 : 2 * NMAX * aw_of<NM>() * 2, CZ_B = 16 * 2 * CZW * 4;
+     __shared__ __attribute__((aligned(16))) unsigned char smem[AS_B > CZ_B ? AS_B : CZ_B];
+     __shared__ __attribute__((aligned(16))) BSlot bds[8];
+-    __shared__ __attribute__((aligned(16))) uint32_t sts[8][Raw2<K>::ST_W];
++    __shared__ __attribute__((aligned(16))) uint32_t sts[8][Raw2<K2>::ST_W];
+     __shared__ int s_asg[NMAX];
+     float (*cz)[2][CZW] = reinterpret_cast<float (*)[2][CZW]>(smem);   // [row][strip][col]
+ 
+@@ -779,7 +785,7 @@ __device__ void down_body(const MoeView& a)
+     const int job = (int) blockIdx.x / pairs, sp = (int) blockIdx.x % pairs;
+     const Job jb = load_job(a, job);
+     if (jb.n == 0) return;
+-    if (a.k2d && gp<const int>(a.k2d)[jb.e] != 2 * K) return;   // another launch's bits
++    if (a.k2d && gp<const int>(a.k2d)[jb.e] != K2) return;   // another launch's bits
+     const int n = jb.n, RB = (n + 15) >> 4;
+     const Ex ep = expert(a, jb.e);
+     if (tid < NMAX) s_asg[tid] = tid < n ? gp<const int>(a.order)[jb.first + tid] : -1;
+@@ -792,20 +798,20 @@ __device__ void down_body(const MoeView& a)
+     for (int t = 0; t < 2; ++t)
+         #pragma unroll
+         for (int rb = 0; rb < RBM; ++rb) acc[t][rb] = (f32x8) {0, 0, 0, 0, 0, 0, 0, 0};
+-    if constexpr (GA && PF_RAWREG_DOWN && K <= 5)
++    if constexpr (GA && PF_RAWREG_DOWN && K2 <= 10)
+     {
+         switch (RB)
+         {
+-            case 1: kloop_g3<K, 1, NM>(wbase, (size_t) NT * TW, KT, act, (int) a.I, n, bds[wave], acc, lane); break;
+-            case 2: kloop_g3<K, 2, NM>(wbase, (size_t) NT * TW, KT, act, (int) a.I, n, bds[wave], acc, lane); break;
+-            case 3: kloop_g3<K, 3, NM>(wbase, (size_t) NT * TW, KT, act, (int) a.I, n, bds[wave], acc, lane); break;
+-            default: kloop_g3<K, 4, NM>(wbase, (size_t) NT * TW, KT, act, (int) a.I, n, bds[wave], acc, lane);
++            case 1: kloop_g3<K2, 1, NM>(wbase, (size_t) NT * TW, KT, act, (int) a.I, n, bds[wave], acc, lane); break;
++            case 2: kloop_g3<K2, 2, NM>(wbase, (size_t) NT * TW, KT, act, (int) a.I, n, bds[wave], acc, lane); break;
++            case 3: kloop_g3<K2, 3, NM>(wbase, (size_t) NT * TW, KT, act, (int) a.I, n, bds[wave], acc, lane); break;
++            default: kloop_g3<K2, 4, NM>(wbase, (size_t) NT * TW, KT, act, (int) a.I, n, bds[wave], acc, lane);
+         }
+     }
+     else if constexpr (GA)
+-        kloop_grb<K, NM>(RB, wbase, (size_t) NT * TW, KT, act, (int) a.I, n, sts[wave], bds[wave], acc, lane);
++        kloop_grb<K2, NM>(RB, wbase, (size_t) NT * TW, KT, act, (int) a.I, n, sts[wave], bds[wave], acc, lane);
+     else
+-        kloop_rb<K, 1, NM>(RB, wbase, (size_t) NT * TW, KT, act, act, (int) a.I, n, reinterpret_cast<_Float16*>(smem), 0, sts[wave], bds[wave], acc, tid);
++        kloop_rb<K2, 1, NM>(RB, wbase, (size_t) NT * TW, KT, act, act, (int) a.I, n, reinterpret_cast<_Float16*>(smem), 0, sts[wave], bds[wave], acc, tid);
+     if constexpr (GA) lds_barrier();
+ 
+     const AS1 _Float16* dsv = gp<const _Float16>(ep.dv) + sp * 256;
+@@ -984,13 +990,14 @@ extern "C" __global__ __launch_bounds__(1024) void tf_ds_exl3_pf_experts_count(t
+ extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_place(tf_ds_exl3_pf_args a) { pfmoe::place_body(view_of(a), (int) a.nmax); }
+ extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_rot(tf_ds_exl3_pf_args a) { pfmoe::rot_body(view_of(a)); }
+ extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_combine(tf_ds_exl3_pf_args a) { pfmoe::combine_body(view_of(a)); }
+-#define PF_EXPERTS_ENTRY(KB, K2B) \
+-    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_gu64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::gu_body<KB, 64>(view_of(a)); } \
+-    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 64>(view_of(a)); } \
+-    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_gu128_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::gu_body<KB, 128>(view_of(a)); } \
+-    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down128_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 128>(view_of(a)); }
+-PF_EXPERTS_ENTRY(2, 4)
+-PF_EXPERTS_ENTRY(3, 6)
+-PF_EXPERTS_ENTRY(4, 8)
+-PF_EXPERTS_ENTRY(5, 10)
+-PF_EXPERTS_ENTRY(6, 12)
++#define PF_EXPERTS_ENTRY(K2B) \
++    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_gu64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::gu_body<K2B, 64>(view_of(a)); } \
++    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<K2B, 64>(view_of(a)); } \
++    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_gu128_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::gu_body<K2B, 128>(view_of(a)); } \
++    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down128_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<K2B, 128>(view_of(a)); }
++PF_EXPERTS_ENTRY(4)
++PF_EXPERTS_ENTRY(5)
++PF_EXPERTS_ENTRY(6)
++PF_EXPERTS_ENTRY(8)
++PF_EXPERTS_ENTRY(10)
++PF_EXPERTS_ENTRY(12)
+\ No newline at end of file
+diff --git a/zig/kernels/hip/dsv41/registry.json b/zig/kernels/hip/dsv41/registry.json
+index d9adbab..7b3f74e 100644
+--- a/zig/kernels/hip/dsv41/registry.json
++++ b/zig/kernels/hip/dsv41/registry.json
+@@ -156,6 +156,9 @@
+     {"id": "exl3.experts.grouped_mma", "symbol": "tf_ds_exl3_experts_grouped_mma_lo2_hi10", "spec": {"cb": 2, "lo": 2, "hi": 10}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
+     {"id": "exl3.experts.grouped_rows", "symbol": "tf_ds_exl3_experts_grouped_rows_lo2_hi10", "spec": {"cb": 2, "lo": 2, "hi": 10}, "block": [128, 1, 1], "numerics": "exl3.experts_grouped"},
+     {"id": "exl3.experts.grouped_cp", "symbol": "tf_ds_exl3_experts_grouped_cp_lo2_hi10_epi1", "spec": {"cb": 2, "lo": 2, "hi": 10, "epi": 1}, "block": [128, 1, 1], "numerics": "exl3.experts_grouped"},
++    {"id": "exl3.gate_prefix", "symbol": "tf_ds_gate_prefix", "block": [128, 1, 1], "numerics": "exl3.experts_grouped"},
++    {"id": "exl3.down_shape", "symbol": "tf_ds_down_shape", "block": [128, 1, 1], "numerics": "exl3.experts_grouped"},
++    {"id": "exl3.q_short", "symbol": "tf_ds_q_short", "block": [256, 1, 1], "lds_dynamic_max": 32768, "numerics": "exl3.linear"},
+     {"id": "exl3.experts.grouped_cp", "symbol": "tf_ds_exl3_experts_grouped_cp_lo2_hi10_epi2", "spec": {"cb": 2, "lo": 2, "hi": 10, "epi": 2}, "block": [128, 1, 1], "numerics": "exl3.experts_grouped"},
+     {"id": "exl3.experts.grouped_mma", "symbol": "tf_ds_exl3_experts_grouped_mma_lo2_hi16", "spec": {"cb": 2, "lo": 2, "hi": 16}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
+     {"id": "exl3.experts.grouped_rows", "symbol": "tf_ds_exl3_experts_grouped_rows_lo2_hi16", "spec": {"cb": 2, "lo": 2, "hi": 16}, "block": [128, 1, 1], "numerics": "exl3.experts_grouped"},
+@@ -177,6 +180,10 @@
+     {"id": "exl3.pf_experts.down", "symbol": "tf_ds_exl3_pf_experts_down64_k4", "spec": {"k2": 4, "cb": 2, "nm": 64}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
+     {"id": "exl3.pf_experts.gu", "symbol": "tf_ds_exl3_pf_experts_gu128_k4", "spec": {"k2": 4, "cb": 2, "nm": 128}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
+     {"id": "exl3.pf_experts.down", "symbol": "tf_ds_exl3_pf_experts_down128_k4", "spec": {"k2": 4, "cb": 2, "nm": 128}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
++    {"id": "exl3.pf_experts.gu", "symbol": "tf_ds_exl3_pf_experts_gu64_k5", "spec": {"k2": 5, "cb": 2, "nm": 64}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
++    {"id": "exl3.pf_experts.down", "symbol": "tf_ds_exl3_pf_experts_down64_k5", "spec": {"k2": 5, "cb": 2, "nm": 64}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
++    {"id": "exl3.pf_experts.gu", "symbol": "tf_ds_exl3_pf_experts_gu128_k5", "spec": {"k2": 5, "cb": 2, "nm": 128}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
++    {"id": "exl3.pf_experts.down", "symbol": "tf_ds_exl3_pf_experts_down128_k5", "spec": {"k2": 5, "cb": 2, "nm": 128}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
+     {"id": "exl3.pf_experts.gu", "symbol": "tf_ds_exl3_pf_experts_gu64_k6", "spec": {"k2": 6, "cb": 2, "nm": 64}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
+     {"id": "exl3.pf_experts.down", "symbol": "tf_ds_exl3_pf_experts_down64_k6", "spec": {"k2": 6, "cb": 2, "nm": 64}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
+     {"id": "exl3.pf_experts.gu", "symbol": "tf_ds_exl3_pf_experts_gu128_k6", "spec": {"k2": 6, "cb": 2, "nm": 128}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
+diff --git a/zig/src/families/dsv41/checkpoint.zig b/zig/src/families/dsv41/checkpoint.zig
+index 4eb1b71..1860800 100644
+--- a/zig/src/families/dsv41/checkpoint.zig
++++ b/zig/src/families/dsv41/checkpoint.zig
+@@ -1,6 +1,6 @@
+ //! The checkpoint's tensors as the split takes them, by the loader's keys (plan.zig): whole, by input rows or by
+ //! output columns, in the dtypes the Python loader keeps, so each entry's bytes equal the lane's rank cache entry.
+-//! A dense projection (part "dense": the `.weight` tensor, bf16 [N, K]) is sliced the same way: its input rows are the
++//! A dense projection (part "dense": the `.weight` tensor, bf16 or f16 [N, K]) is sliced the same way: its input rows are the
+ //! weight's columns, its output columns the weight's rows.
+ const std = @import("std");
+ const core = @import("core");
+@@ -82,6 +82,19 @@ pub fn denseOf(sh: *const Shards, c: Config, dspark: bool) !plan.Dense {
+         const bit = @as(u64, 1) << @intCast(i);
+         if (sh.get(try std.fmt.bufPrint(&nb, "{s}.attn.wo_b.weight", .{p})) != null) dn.wo_b |= bit;
+         if (sh.get(try std.fmt.bufPrint(&nb, "{s}.ffn.shared_experts.w2.weight", .{p})) != null) dn.shared_w2 |= bit;
++        inline for (.{
++            .{ "comp_wkv", "attn.compressor.wkv" },
++            .{ "comp_wgate", "attn.compressor.wgate" },
++            .{ "idx_wk", "attn.indexer.wk" },
++            .{ "engram_wkv", "engram.wkv" },
++        }) |proj| {
++            if (sh.get(try std.fmt.bufPrint(&nb, "{s}.{s}.trellis", .{ p, proj[1] })) == null) {
++                if (sh.get(try std.fmt.bufPrint(&nb, "{s}.{s}.weight", .{ p, proj[1] }))) |t| {
++                    if (t.rank != 2 or t.dtype != .f16) return error.UnexpectedTensor;
++                    @field(dn, proj[0]) |= bit;
++                }
++            }
++        }
+     }
+     return dn;
+ }
+@@ -143,7 +156,15 @@ fn source(sh: *const Shards, k: Key, buf: []u8) !Source {
+         const tail = if (std.mem.eql(u8, k.part, "tr")) "trellis" else if (std.mem.eql(u8, k.part, "suh")) "suh" else if (std.mem.eql(u8, k.part, "svh")) "svh" else if (std.mem.eql(u8, k.part, "dense")) "weight" else return error.BadKey;
+         break :blk try std.fmt.bufPrint(buf, "{s}.{s}", .{ k.name, tail });
+     };
+-    return .{ .t = sh.get(name) orelse return error.MissingTensor, .name = name };
++    if (sh.get(name)) |t| return .{ .t = t, .name = name };
++    // Keep 1017 keys in both plans and caches, but use the physical name for shard spans.
++    const alias = if (std.mem.eql(u8, name, "mtp.2.markov_head.embed.weight"))
++        "mtp.2.markov_head.markov_w1.weight"
++    else if (std.mem.eql(u8, name, "mtp.2.markov_head.head.weight"))
++        "mtp.2.markov_head.markov_w2.weight"
++    else
++        return error.MissingTensor;
++    return .{ .t = sh.get(alias) orelse return error.MissingTensor, .name = alias };
+ }
+ 
+ /// The layout `key` reads into.
+@@ -157,8 +178,14 @@ pub fn describe(sh: *const Shards, key: []const u8) !Slice {
+         if (std.mem.eql(u8, k.part, "dense")) {
+             // [N, K]: output columns are the weight's rows, input rows its columns
+             if (s.t.rank != 2) return error.UnexpectedTensor;
+-            if (k.cols) |c| out.shape[0] = c[1] - c[0];
+-            if (k.rows) |r| out.shape[1] = r[1] - r[0];
++            if (k.cols) |c| {
++                if (c[0] == c[1] or c[1] > s.t.dim(0)) return error.BadSlice;
++                out.shape[0] = c[1] - c[0];
++            }
++            if (k.rows) |r| {
++                if (r[0] == r[1] or r[1] > s.t.dim(1)) return error.BadSlice;
++                out.shape[1] = r[1] - r[0];
++            }
+         } else if (std.mem.eql(u8, k.part, "tr")) {
+             if (k.rows) |r| out.shape[0] = (r[1] - r[0]) / 16;
+             if (k.cols) |c| out.shape[1] = (c[1] - c[0]) / 16;
+@@ -205,6 +232,16 @@ pub fn readFrom(sh: *const Shards, key: []const u8, bytes: ?[]const u8, out: []u
+         const from = try dtypeOf(t.dtype);
+         if (k.dtype == null or k.dtype.? == from) return @memcpy(out, t.bytes);
+         if (from == .f16 and k.dtype.? == .f32) return widenHalf(t.bytes, out);
++        if (from == .bf16 and k.dtype.? == .f32 and
++            (std.mem.endsWith(u8, k.name, ".engram.q_weight") or std.mem.endsWith(u8, k.name, ".engram.k_weight")))
++        {
++            // BF16 is the high half of F32; preserve signed zero and NaN payloads.
++            for (0..t.bytes.len / 2) |i| {
++                const bits = std.mem.readInt(u16, t.bytes[2 * i ..][0..2], .little);
++                std.mem.writeInt(u32, out[4 * i ..][0..4], @as(u32, bits) << 16, .little);
++            }
++            return;
++        }
+         return error.UnsupportedConversion;
+     }
+     const es = (try dtypeOf(t.dtype)).size();
+@@ -355,3 +392,52 @@ test "a dense weight's slices: input rows are its columns, output columns its ro
+     try read(&sh, "w|None|None|dense", &whole);
+     try std.testing.expectEqualSlices(u8, &body, &whole);
+ }
++test "Mia: detect F16 projections, slice Engram and keep canonical Markov cache keys" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const io = std.testing.io;
++    var tmp = std.testing.tmpDir(.{ .iterate = true });
++    defer tmp.cleanup();
++    const json =
++        \\{"layers.1.engram.wkv.weight":{"dtype":"F16","shape":[2,4],"data_offsets":[0,16]},
++        \\ "layers.1.engram.q_weight":{"dtype":"BF16","shape":[2],"data_offsets":[16,20]},
++        \\ "layers.1.engram.k_weight":{"dtype":"BF16","shape":[1],"data_offsets":[20,22]},
++        \\ "mtp.2.markov_head.markov_w1.weight":{"dtype":"F16","shape":[1],"data_offsets":[22,24]},
++        \\ "mtp.2.markov_head.markov_w2.weight":{"dtype":"F16","shape":[1],"data_offsets":[24,26]}}
++    ;
++    var file: [8 + json.len + 26]u8 = undefined;
++    std.mem.writeInt(u64, file[0..8], json.len, .little);
++    @memcpy(file[8..][0..json.len], json);
++    const body = file[8 + json.len ..];
++    for (body, 0..) |*v, i| v.* = @intCast(i);
++    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &file });
++    const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
++    var sh = try Shards.open(a, io, dir);
++    defer sh.close(io);
++    var why: @import("config.zig").Why = .{};
++    const c = try @import("config.zig").parse(a, @import("config.zig").test_config, &why);
++    const dn = try denseOf(&sh, c, true);
++    const w = try plan.wants(a, c, .{ .rank = 1, .world = 2 }, true, dn);
++    for (w) |x| {
++        if (std.mem.eql(u8, x.key, "layers.1.engram.wkv|None|(3072, 6144)|dense")) {
++            try std.testing.expectEqual(DType.f16, x.dtype.?);
++            break;
++        }
++    } else return error.MissingDenseProjection;
++    var out: [8]u8 = undefined;
++    try read(&sh, "layers.1.engram.wkv|None|(2, 4)|dense", &out);
++    try std.testing.expectEqualSlices(u8, &.{ 4, 5, 6, 7, 12, 13, 14, 15 }, &out);
++    try std.testing.expectError(error.BadSlice, describe(&sh, "layers.1.engram.wkv|None|(2, 5)|dense"));
++    try read(&sh, "layers.1.engram.q_weight|torch.float32", &out);
++    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 16, 17, 0, 0, 18, 19 }, &out);
++    try readFrom(&sh, "layers.1.engram.k_weight|torch.float32", body[20..22], out[0..4]);
++    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 20, 21 }, out[0..4]);
++    for ([_][]const u8{ "mtp.2.markov_head.embed.weight|None", "mtp.2.markov_head.head.weight|None" }, 0..) |key, i| {
++        const sp = try span(&sh, key);
++        const bytes = sp.file.map.memory[sp.offset..][0..sp.len];
++        try readFrom(&sh, key, bytes, out[0..2]);
++        try std.testing.expectEqualSlices(u8, body[22 + 2 * i ..][0..2], out[0..2]);
++    }
++    try std.testing.expectError(error.MissingTensor, describe(&sh, "mtp.1.markov_head.head.weight|None"));
++}
+diff --git a/zig/src/families/dsv41/dense.zig b/zig/src/families/dsv41/dense.zig
+index 90bbaa9..fd43566 100644
+--- a/zig/src/families/dsv41/dense.zig
++++ b/zig/src/families/dsv41/dense.zig
+@@ -1,22 +1,85 @@
+-//! Dense bf16 projections (weights.Linear.dense: a fine-tuned pack's attn.wo_b and shared expert's w2 in
+-//! layers 10-36, bf16 [N, K] by the rank's input rows): a decode / verify window's rows through dense.hip's GEMV (each
+-//! row's arithmetic independent of the window: the EXL3 decode paths' row invariance), a prompt chunk's through
+-//! hipBLAS GemmEx (bf16 in, fp32 compute and out), and the shared expert's activation (dense.hip's swiglu, the
+-//! reference Expert.forward's clamps and silu in fp32, then bf16).
++//! Dense [N, K] projections with bf16 inputs and fp32 accumulation. Decode and verify use row-invariant
++//! GEMV. Prompt chunks use the same kernel for native FP16 weights (compressor, index key and Engram),
++//! and hipBLAS GemmEx for bf16 wo_b and shared w2. The shared activation rounds to bf16 before w2.
+ const std = @import("std");
+ const gpu = @import("gpu");
+ const weights = @import("weights.zig");
+ const blas = @import("blas.zig");
+ 
+ /// dense.hip's kernels (hip_load.zig binds them; absent from a kit without the dense group).
+-pub const Kernels = struct { gemv: gpu.Function, swiglu: gpu.Function, edit: ?gpu.Function = null }; // edit: newer kits
++pub const Kernels = struct { row_parallel: bool = false, eng_parallel: bool = false, gemv: gpu.Function, swiglu: gpu.Function, edit: ?gpu.Function = null }; // edit: newer kits
++
++pub fn required(lay: *const weights.Layer) bool {
++    for ([_]?weights.Linear{ lay.comp_wkv, lay.comp_wgate, lay.idx_wk, lay.engram_wkv }) |opt| {
++        if (opt) |l| if (l.dense != 0) return true;
++    }
++    return lay.wo_b.dense != 0 or (lay.shared != null and lay.shared.?.w2.dense != 0);
++}
+ 
+ /// The output columns a GEMV block owns (dense.hip: 8 waves of 4).
+ pub const block_cols = 32;
+ 
+-/// y [rows, l.n] fp32 (rows ldy floats apart) = x [rows, l.k] bf16 (rows ldx elements apart) . l^T, or y + that when
+-/// `accumulate` (one fp32 add a value).
+-pub fn gemv(k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, accumulate: bool) !void {
++fn rowGrid(enabled: bool, fp16: bool, rows: usize, n: usize) u32 {
++    if (!enabled or !fp16 or rows < 32 or n > 512) return 1;
++    return @intCast(@min(256, (rows + 7) / 8));
++}
++
++test "Mia narrow FP16 projections split long prompts into disjoint eight-row passes" {
++    try std.testing.expectEqual(1, rowGrid(false, true, 2048, 512));
++    try std.testing.expectEqual(1, rowGrid(true, false, 2048, 512));
++    try std.testing.expectEqual(1, rowGrid(true, true, 6, 512));
++    try std.testing.expectEqual(1, rowGrid(true, true, 2048, 25600));
++    try std.testing.expectEqual(256, rowGrid(true, true, 2048, 512));
++    for ([_]usize{ 33, 67, 2047, 2048, 2049 }) |rows| {
++        const groups = rowGrid(true, true, rows, 128);
++        try std.testing.expect(groups > 1 and groups <= 256);
++        var hits = std.mem.zeroes([2049]u8);
++        for (0..groups) |g| {
++            var start = g * 8;
++            while (start < rows) : (start += groups * 8) {
++                for (start..@min(start + 8, rows)) |j| hits[j] += 1;
++            }
++        }
++        for (hits[0..rows]) |h| try std.testing.expectEqual(1, h);
++    }
++}
++
++fn engStripes(enabled: bool, fp16: bool, rows: usize, n: usize, width: usize) u32 {
++    if (!enabled or !fp16 or rows < 64 or n != 12800 or width != 3072) return 0;
++    return if (rows <= 128) 16 else 128;
++}
++
++test "Engram half projection: striped layout only on eligible prompt rows" {
++    try std.testing.expectEqual(128, engStripes(true, true, 1024, 12800, 3072));
++    try std.testing.expectEqual(16, engStripes(true, true, 103, 12800, 3072));
++    try std.testing.expectEqual(0, engStripes(false, true, 1024, 12800, 3072));
++    try std.testing.expectEqual(0, engStripes(true, false, 1024, 12800, 3072));
++    try std.testing.expectEqual(0, engStripes(true, true, 1024, 25600, 3072));
++    try std.testing.expectEqual(0, engStripes(true, true, 6, 12800, 3072));
++    try std.testing.expectEqual(0, engStripes(true, true, 1024, 12800, 5120));
++}
++
++/// The final i32's bit 0 retains the old accumulation ABI; bit 2 selects bf16 output.
++pub const Output = enum(i32) {
++    f32 = 0,
++    add_f32 = 1,
++    bf16 = 4,
++
++    fn flags(out: Output, fp16: bool) i32 {
++        return @backingInt(out) | (if (fp16) @as(i32, 2) else 0);
++    }
++};
++
++test "dense GEMV flags preserve legacy accumulation and independently select FP16 weights" {
++    try std.testing.expectEqual(0, Output.f32.flags(false));
++    try std.testing.expectEqual(1, Output.add_f32.flags(false));
++    try std.testing.expectEqual(2, Output.f32.flags(true));
++    try std.testing.expectEqual(3, Output.add_f32.flags(true));
++    try std.testing.expectEqual(6, Output.bf16.flags(true));
++}
++
++/// y [rows, l.n] = x [rows, l.k] bf16 . l^T. Both strides count elements of their own dtype.
++pub fn gemv(k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, out: Output) !void {
+     if (l.dense == 0) return error.NotDense;
+     if (rows == 0) return;
+     if (l.k % 128 != 0 or l.dense % 16 != 0 or ldx < l.k or ldy < l.n) return error.UnsupportedShape;
+@@ -29,14 +92,16 @@ pub fn gemv(k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx: us
+     a.add(@as(i32, @intCast(rows)));
+     a.add(@as(i64, @intCast(ldx)));
+     a.add(@as(i64, @intCast(ldy)));
+-    a.add(@as(i32, @intFromBool(accumulate)));
+-    try gpu.launch.launch(k.gemv, .{ .grid = .{ .x = @intCast((l.n + block_cols - 1) / block_cols) }, .block = .{ .x = 256 } }, s, &a);
++    const stripes = engStripes(k.eng_parallel, l.fp16, rows, l.n, l.k);
++    a.add(out.flags(l.fp16) | (if (stripes != 0) @as(i32, 8) else 0));
++    try gpu.launch.launch(k.gemv, .{ .grid = .{ .x = @intCast((l.n + block_cols - 1) / block_cols), .y = if (stripes != 0) stripes else rowGrid(k.row_parallel, l.fp16, rows, l.n) }, .block = .{ .x = 256 } }, s, &a);
+ }
+ 
+ /// The same product for a prompt chunk: hipBLAS GemmEx (HIP builds only).
+ pub fn gemm(b: *const blas.Blas, l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, accumulate: bool) !void {
+     if (l.dense == 0) return error.NotDense;
+     if (rows == 0) return;
++    if (l.fp16) return error.UnsupportedDType;
+     if (comptime gpu.backend == .hip) {
+         try b.gemmBf16(l.dense, x, ldx, y, ldy, rows, l.k, l.n, accumulate);
+     } else return error.NotPortedYet;
+diff --git a/zig/src/families/dsv41/exl3_experts.zig b/zig/src/families/dsv41/exl3_experts.zig
+index 2f0c60b..69e4070 100644
+--- a/zig/src/families/dsv41/exl3_experts.zig
++++ b/zig/src/families/dsv41/exl3_experts.zig
+@@ -61,6 +61,8 @@ pub const Kernels = struct {
+     decode_prep: gpu.Function, // <__nv_bfloat16>
+     mma: [3]?gpu.Function = @splat(null), // grouped_mma_kernel<CB, LO, HI, FOLD true, KB 4> by range()
+     rows: [3]?gpu.Function = @splat(null), // grouped_rows_kernel<CB, 8, 4, 1, LO, HI, 2, FOLD false> by range()
++    down_shape: ?gpu.Function = null,
++    gate_prefix: ?gpu.Function = null,
+     cp: [3][2]?gpu.Function = @splat(@splat(null)), // grouped_cp_kernel<CB, 8, 4, 3, LO, HI, EPI> by range(), EPI - 1
+     /// The AMD kit's prompt experts (exl3.pf_experts.*, hip_load.zig); null in a CUDA build or a kit without them.
+     pf: ?Pf = null,
+@@ -201,6 +203,10 @@ pub const PfPlan = struct {
+ /// weights.Experts.k2_masks) or the shapes are not (a 2D node's halves stay on exl3_experts2d).
+ pub fn pfPlan(ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) ?PfPlan {
+     const masks = ex.k2_masks orelse return null;
++    // Only widths instantiated by exl3_pf.hip. The loader gates K2=5;
++    // prompt checks the actual bindings before launching any part of the plan.
++    const fixed: u32 = (1 << 4) | (1 << 5) | (1 << 6) | (1 << 8) | (1 << 10) | (1 << 12);
++    if ((masks[0] | masks[1]) & ~fixed != 0) return null;
+     const d: usize = ex.dims;
+     const i: usize = ex.width;
+     const e: usize = ex.count;
+@@ -236,13 +242,18 @@ pub fn pfPlan(ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u
+     return plan;
+ }
+ 
++fn pfSupports(pf: *const Pf, plan: PfPlan) bool {
++    for (plan.k2_gu[0..plan.n_gu]) |k2| if (pf.gu[plan.nm][k2] == null) return false;
++    for (plan.k2_d[0..plan.n_d]) |k2| if (pf.down[plan.nm][k2] == null) return false;
++    return true;
++}
++
+ /// pfPlan's launches on `s` (blocks of 1,024 threads for count, 256 for the others).
+ pub fn promptPf(pf: *const Pf, s: gpu.Stream, plan: PfPlan) !void {
+     const i: usize = plan.args.i;
+     const d: usize = plan.args.d;
+     const mj: usize = plan.args.maxjobs;
+-    for (plan.k2_gu[0..plan.n_gu]) |k2| _ = pf.gu[plan.nm][k2] orelse return error.MissingKernel;
+-    for (plan.k2_d[0..plan.n_d]) |k2| _ = pf.down[plan.nm][k2] orelse return error.MissingKernel;
++    if (!pfSupports(pf, plan)) return error.MissingKernel;
+     try pfLaunch(pf.count, s, plan.grids[0], 1024, plan.args);
+     try pfLaunch(pf.place, s, plan.grids[1], 256, plan.args);
+     try pfLaunch(pf.rot, s, plan.grids[2], 256, plan.args);
+@@ -333,7 +344,9 @@ pub fn prompt(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: Scratch
+     const e: usize = ex.count;
+     const slots = sc.slots;
+     if (r < exact_rows or r > sc.rows) return error.NotAPromptChunk;
+-    if (k.pf) |*pf| if (pfPlan(ex, sc, x, x_stride, pick, wts, out, r, limit)) |plan| return promptPf(pf, s, plan);
++    if (k.pf) |*pf| if (pfPlan(ex, sc, x, x_stride, pick, wts, out, r, limit)) |plan| {
++        if (pfSupports(pf, plan)) return promptPf(pf, s, plan);
++    };
+     if (slots > 32 or i % 128 != 0 or d % 128 != 0) return error.UnsupportedShape;
+     const cgu = try config(d, i, true);
+     const cd = try config(i, d, false);
+@@ -496,8 +509,8 @@ pub fn decode(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeS
+     var fs: [3]gpu.Function = undefined;
+     for (&ls, &fs) |*l, *f| f.* = switch (l.kernel) {
+         .prep => k.decode_prep,
+-        .gate_up => k.cp[l.range][0] orelse return error.MissingKernel,
+-        .down => k.cp[l.range][1] orelse return error.MissingKernel,
++        .gate_up => (if (gateFast(l.range, ex.dims, ex.width, sc.slots, r, l.cfg.grid.z)) k.gate_prefix else null) orelse k.cp[l.range][0] orelse return error.MissingKernel,
++        .down => (if (downFast(l.range, ex.dims, ex.width, sc.slots, r, l.cfg.grid.z)) k.down_shape else null) orelse k.cp[l.range][1] orelse return error.MissingKernel,
+     };
+     for (&ls, fs) |*l, f| try gpu.launch.launch(f, l.cfg, s, &l.args);
+ }
+@@ -610,6 +623,24 @@ test "a TP2 DeepSeek-V4.1 rank's prompt experts on the AMD kit" {
+     const sz = Scratch.sizes(2048, 7, 5120, 1152, 385);
+     try std.testing.expect(sz[12] >= 12 * plan.args.maxjobs and sz[13] == 8 * 1025 and sz[11] == 4 * 14336);
+     try std.testing.expect(sz[3] >= 4 * 2048 * 7 * 5120);
++    // Mia 1214: mixed 2.5-bit routed and integer shared experts.
++    ex.k2_masks = .{ 1 << 5 | 1 << 8, 1 << 5 | 1 << 10 };
++    for ([_]usize{ 2048, 4096 }) |rows| {
++        const mixed = pfPlan(ex, sc, 0x100, 5120, 0x200, 0x300, 0x400, rows, 10) orelse return error.TestUnexpectedResult;
++        var kit: Pf = .{ .count = undefined, .place = undefined, .rot = undefined, .combine = undefined };
++        kit.gu[mixed.nm][8] = @as(gpu.Function, undefined);
++        kit.down[mixed.nm][10] = @as(gpu.Function, undefined);
++        try std.testing.expect(!pfSupports(&kit, mixed));
++        kit.gu[mixed.nm][5] = @as(gpu.Function, undefined);
++        try std.testing.expect(!pfSupports(&kit, mixed));
++        kit.down[mixed.nm][5] = @as(gpu.Function, undefined);
++        try std.testing.expect(pfSupports(&kit, mixed));
++        try std.testing.expectEqualSlices(u32, &.{ 5, 8 }, mixed.k2_gu[0..mixed.n_gu]);
++        try std.testing.expectEqualSlices(u32, &.{ 5, 10 }, mixed.k2_d[0..mixed.n_d]);
++    }
++    ex.k2_masks = .{ 1 << 5, 1 << 7 };
++    try std.testing.expect(pfPlan(ex, sc, 0x100, 5120, 0x200, 0x300, 0x400, 2048, 10) == null);
++    ex.k2_masks = .{ 1 << 6 | 1 << 8, 1 << 6 | 1 << 10 };
+     // a 2D node's halves stay on exl3_experts2d
+     ex.width = 640;
+     try std.testing.expect(pfPlan(ex, sc, 0x100, 5120, 0x200, 0x300, 0x400, 2048, 10) == null);
+@@ -628,3 +659,21 @@ test "a TP2 DeepSeek-V4.1 rank's decode scratch and windows" {
+     try std.testing.expectError(error.NotADecodeWindow, decodeLaunches(ex, small, 0, 5120, 0, 0, 0, 9, 10));
+     _ = try decodeLaunches(ex, small, 0, 5120, 0, 0, 0, 8, 10);
+ }
++
++test "gate specialization only binds the measured layout" {
++    for (1..9) |m| try std.testing.expect(gateFast(1,5120,1152,7,m,8));
++    const cases = [_][6]usize{.{0,5120,1152,7,4,8},.{2,5120,1152,7,4,8},.{1,512,1152,7,4,8},.{1,5120,1024,7,4,8},.{1,5120,1152,6,4,8},.{1,5120,1152,7,0,8},.{1,5120,1152,7,9,8},.{1,5120,1152,7,4,4}};
++    for (cases) |v| try std.testing.expect(!gateFast(v[0],v[1],v[2],v[3],v[4],v[5]));
++}
++fn gateFast(set: usize, d: usize, width: usize, slots: usize, m: usize, z: usize) bool {
++    return set == 1 and d == 5120 and width == 1152 and slots == 7 and m >= 1 and m <= 8 and z == 8;
++}
++
++test "down specialization only binds the measured layout" {
++    for (1..9) |m| try std.testing.expect(downFast(1,5120,1152,7,m,1));
++    const cases = [_][6]usize{.{0,5120,1152,7,4,1},.{2,5120,1152,7,4,1},.{1,512,1152,7,4,1},.{1,5120,1024,7,4,1},.{1,5120,1152,6,4,1},.{1,5120,1152,7,0,1},.{1,5120,1152,7,9,1},.{1,5120,1152,7,4,4}};
++    for (cases) |v| try std.testing.expect(!downFast(v[0],v[1],v[2],v[3],v[4],v[5]));
++}
++fn downFast(set: usize, d: usize, width: usize, slots: usize, m: usize, z: usize) bool {
++    return set == 1 and d == 5120 and width == 1152 and slots == 7 and m >= 1 and m <= 8 and z == 1;
++}
+\ No newline at end of file
+diff --git a/zig/src/families/dsv41/exl3_linear.zig b/zig/src/families/dsv41/exl3_linear.zig
+index 2bd5154..b2690e3 100644
+--- a/zig/src/families/dsv41/exl3_linear.zig
++++ b/zig/src/families/dsv41/exl3_linear.zig
+@@ -90,6 +90,7 @@ comptime {
+ /// The cubin's kernels: glinear_kernel<K2, codebook, warps> by name, and rot_many_kernel.
+ pub const Kernels = struct {
+     module: gpu.Module,
++    q_short: ?gpu.Function = null,
+     rot_many: gpu.Function,
+     glinear: [17][3][2]?gpu.Function = @splat(@splat(@splat(null))),
+     /// The functions are the AMD kit's (hip_load.zig): unload leaves its modules alone.
+@@ -214,7 +215,7 @@ pub fn glinear(k: *const Kernels, stream: gpu.Stream, calls: []const Call, m: us
+             a.n += 1;
+         }
+         a.discard = @intFromBool(discard and any_z);
+-        const f = k.glinear[first.layer.k2][codebook_mul1][if (pf.wk == 8) 1 else 0] orelse return error.MissingKernel;
++        const f = (if (qFast(first.layer.k2, pf.wk, @intCast(a.n), first.layer.k, first.layer.n, pf.sk, m)) k.q_short else null) orelse k.glinear[first.layer.k2][codebook_mul1][if (pf.wk == 8) 1 else 0] orelse return error.MissingKernel;
+         var args: gpu.Args = .{};
+         args.add(a);
+         const smem: u32 = @intCast(pf.wk * @min(m, 8) * 128 * 4);
+@@ -269,3 +270,13 @@ test "a 2D node's column part keeps its TP2 slice's plan" {
+     const whole: weights.Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 1024, .n = 16384, .k2 = 2 };
+     try std.testing.expectEqual(plan(1024, 16384), plan(whole.k, planN(whole)));
+ }
++
++test "single unsplit q only" {
++    try std.testing.expect(qFast(10,8,1,1280,16384,1,6));
++    const good = [_]usize{10,8,1,1280,16384,1,6};
++    for (0..7) |i| { var v = good; v[i] = 0; try std.testing.expect(!qFast(v[0],v[1],v[2],v[3],v[4],v[5],v[6])); }
++    try std.testing.expect(!qFast(10,8,1,1280,16384,1,9));
++}
++fn qFast(bits:usize,w:usize,n:usize,k:usize,cols:usize,sk:usize,m:usize) bool {
++    return bits==10 and w==8 and n==1 and k==1280 and cols==16384 and sk==1 and m>=1 and m<=8;
++}
+\ No newline at end of file
+diff --git a/zig/src/families/dsv41/hip_load.zig b/zig/src/families/dsv41/hip_load.zig
+index 0347c41..b45ee80 100644
+--- a/zig/src/families/dsv41/hip_load.zig
++++ b/zig/src/families/dsv41/hip_load.zig
+@@ -63,7 +63,7 @@ pub const params = struct {
+     // exl3_experts.zig (a/b: gate and up, or down twice)
+     pub const GroupCount = extern struct { pick: u64, counts: u64, p: i32 };
+     // dense.zig (p-par, dense.hip)
+-    pub const DenseGemv = extern struct { w: u64, x: u64, y: u64, k: i32, n: i32, rows: i32, ldx: i64, ldy: i64, accumulate: i32 };
++    pub const DenseGemv = extern struct { w: u64, x: u64, y: u64, k: i32, n: i32, rows: i32, ldx: i64, ldy: i64, flags: i32 };
+     pub const DenseSwiglu = extern struct { g: u64, u: u64, ld: i64, h: u64, ldh: i64, rows: i32, width: i32, limit: f32 };
+     pub const DenseEdit = extern struct { r: u64, g: u64, alpha: f32, y: u64, ldy: i64, out: u64, ldo: i64, n: i32, accumulate: i32 };
+     pub const GroupPlace = extern struct { pick: u64, counts: u64, ids: u64, count: u64, members: u64, p: i32, slots: i32, e: i32, maxm: i32 };
+@@ -119,7 +119,9 @@ pub fn dense(kit: *const gpu.Kit) !?dense_mod.Kernels {
+     const gemv = try optional(kit, "dense.gemv", params.DenseGemv);
+     const swiglu = try optional(kit, "dense.swiglu", params.DenseSwiglu);
+     if (gemv == null and swiglu == null) return null;
+-    return .{ .gemv = gemv orelse return error.MissingKernel, .swiglu = swiglu orelse return error.MissingKernel, .edit = try optional(kit, "dense.edit", params.DenseEdit) };
++    const parallel = if (std.c.getenv("TF_DS_ROW_SPLIT")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
++    const eng = if (std.c.getenv("TF_DS_ENG_STRIPE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
++    return .{ .eng_parallel = eng, .row_parallel = parallel, .gemv = gemv orelse return error.MissingKernel, .swiglu = swiglu orelse return error.MissingKernel, .edit = try optional(kit, "dense.edit", params.DenseEdit) };
+ }
+ 
+ /// vision.hip's kernels (the tower, for text_image): null when the kit has none of them, an error when only some.
+@@ -348,7 +350,7 @@ pub fn exl3Prefill(kit: *const gpu.Kit) !exl3_prefill.Kernels {
+ 
+ /// The dense decode path: exl3.rot_many, and exl3.glinear by {k2, cb, warps 4 | 8}.
+ pub fn exl3Linear(kit: *const gpu.Kit) !exl3_linear.Kernels {
+-    var k: exl3_linear.Kernels = .{ .module = undefined, .rot_many = try bind(kit, "exl3.rot_many", params.Exl3RotMany), .kit_owned = true };
++    var k: exl3_linear.Kernels = .{ .module = undefined, .q_short = try bind(kit, "exl3.q_short", params.Exl3GLinear), .rot_many = try bind(kit, "exl3.rot_many", params.Exl3RotMany), .kit_owned = true };
+     for (kit.entries, 0..) |*e, i| if (std.mem.eql(u8, e.k.id, "exl3.glinear")) {
+         const warps = try specValue(e, "warps", 8);
+         if (warps != 4 and warps != 8) return error.KitManifest;
+@@ -371,6 +373,8 @@ pub fn exl3Experts(kit: *const gpu.Kit) !exl3_experts.Kernels {
+         .rot_in = try bind(kit, "exl3.experts.rot_in", p.ExpertsRotIn),
+         .gateup_epilogue = try bind(kit, "exl3.experts.gateup_epilogue", p.GateupEpilogue),
+         .down_combine = try bind(kit, "exl3.experts.down_combine", p.DownCombine),
++        .down_shape = try bind(kit, "exl3.down_shape", p.GroupedCp),
++        .gate_prefix = try bind(kit, "exl3.gate_prefix", p.GroupedCp),
+         .decode_prep = try bind(kit, "exl3.experts.decode_prep", p.DecodePrep),
+     };
+     for (kit.entries, 0..) |*e, i| {
+@@ -395,6 +399,8 @@ pub fn exl3Experts(kit: *const gpu.Kit) !exl3_experts.Kernels {
+ /// null when the kit has none of them (exl3_experts.prompt then takes the grouped kernels).
+ fn pfExperts(kit: *const gpu.Kit) !?exl3_experts.Pf {
+     const p = params;
++    // Opt in at kit load, not in the prompt hot path. Missing bindings use grouped experts.
++    const allow_k5 = if (std.c.getenv("TF_DS_EXL3_PF_K5")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+     var k: exl3_experts.Pf = .{
+         .count = try optional(kit, "exl3.pf_experts.count", p.PfExperts) orelse return null,
+         .place = try bind(kit, "exl3.pf_experts.place", p.PfExperts),
+@@ -408,6 +414,7 @@ fn pfExperts(kit: *const gpu.Kit) !?exl3_experts.Pf {
+         const nm = try specValue(e, "nm", 128);
+         if (nm != 64 and nm != 128) return error.KitManifest;
+         const k2 = try specValue(e, "k2", 16);
++        if (k2 == 5 and !allow_k5) continue;
+         if (gu) {
+             k.gu[nm / 128][k2] = try bindAt(kit, i, "exl3.pf_experts.gu", p.PfExperts);
+         } else k.down[nm / 128][k2] = try bindAt(kit, i, "exl3.pf_experts.down", p.PfExperts);
+@@ -427,7 +434,7 @@ test "a 99.81 MHz wall clock is 10.019 ns a tick in 32.32" {
+ 
+ /// The launches the packing tests saw, in order (a fake runtime accepts each one after launch.before records it).
+ const seen = struct {
+-    const Launch = struct { handle: usize, count: usize, offsets: [32]u16, sizes: [32]u16 };
++    const Launch = struct { handle: usize, count: usize, offsets: [32]u16, sizes: [32]u16, last: ?u64 };
+     var launches: [16]Launch = undefined;
+     var n: usize = 0;
+ };
+@@ -437,6 +444,7 @@ fn record(f: gpu.Function, _: gpu.Config, args: *const gpu.Args) gpu.Error!void
+     seen.n += 1;
+     l.handle = @intFromPtr(f.handle);
+     l.count = args.count;
++    l.last = args.integer(args.count -| 1);
+     @memcpy(l.offsets[0..args.count], args.offsets[0..args.count]);
+     @memcpy(l.sizes[0..args.count], args.sizes[0..args.count]);
+ }
+@@ -479,6 +487,50 @@ fn fake(next: *usize) gpu.Function {
+     return .{ .d = &fake_driver, .handle = @ptrFromInt(next.*) };
+ }
+ 
++test "dense decode group bypasses EXL3 counters and stores index keys in bf16" {
++    const prompt = @import("prompt.zig");
++    const saved = gpu.launch.before;
++    defer gpu.launch.before = saved;
++    gpu.launch.before = record;
++    fake_driver.api.hipModuleLaunchKernel = accept;
++    var n: usize = 0x1000;
++    const dk: dense_mod.Kernels = .{ .gemv = fake(&n), .swiglu = fake(&n) };
++    var e: prompt.Engine = undefined;
++    e.dk = &dk;
++    e.s = .{ .d = &fake_driver, .handle = @ptrFromInt(0x20) };
++    var ch: prompt.Chunk = undefined;
++    ch.n_counters = 0;
++    ch.gxh = 0;
++    const l: weights.Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 512, .n = 128, .k2 = 0, .dense = 0x10000 };
++    try expectPacked(prompt.grouped(&e, &ch, 6, &.{l}, &.{0x1000}, &.{512}, &.{0x2000}, &.{128}, &.{.bf16}), .{.{ dk.gemv, params.DenseGemv }});
++    try std.testing.expectEqual(4, seen.launches[0].last.?);
++    ch.n = 129;
++    try expectPacked(prompt.mm(&e, &ch, l, 0x1000, 512, 0x2000, .bf16, 128), .{.{ dk.gemv, params.DenseGemv }});
++    try std.testing.expectEqual(4, seen.launches[0].last.?);
++    var half = l;
++    half.fp16 = true;
++    try expectPacked(prompt.grouped(&e, &ch, 6, &.{ half, half }, &.{ 0x1000, 0x1000 }, &.{ 512, 512 }, &.{ 0x2000, 0x3000 }, &.{ 128, 128 }, &.{ .bf16, .f32 }), .{ .{ dk.gemv, params.DenseGemv }, .{ dk.gemv, params.DenseGemv } });
++    try std.testing.expectEqual(6, seen.launches[0].last.?);
++    try std.testing.expectEqual(2, seen.launches[1].last.?);
++    try expectPacked(prompt.mm(&e, &ch, half, 0x1000, 512, 0x2000, .fp32, 128), .{.{ dk.gemv, params.DenseGemv }});
++    try std.testing.expectEqual(2, seen.launches[0].last.?);
++    try expectPacked(prompt.mm(&e, &ch, half, 0x1000, 512, 0x2000, .bf16, 128), .{.{ dk.gemv, params.DenseGemv }});
++    try std.testing.expectEqual(6, seen.launches[0].last.?);
++
++    // A compressor alongside EXL3 attention projections: only the latter need rotation and counters.
++    var lg: exl3_linear.Kernels = .{ .module = undefined, .rot_many = fake(&n), .kit_owned = true };
++    const gl = fake(&n);
++    lg.glinear[6][exl3_linear.codebook_mul1] = .{ gl, gl };
++    e.lin = &lg;
++    const q: weights.Linear = .{ .words = 0x4000, .suh = 0x5000, .svh = 0x6000, .k = 5120, .n = 1536, .k2 = 6 };
++    ch.gxh = 0x7000;
++    ch.gz = 0x8000;
++    ch.n_counters = 1;
++    ch.counters[0] = .{ .words = q.words, .ptr = 0x9000 };
++    half.k = q.k;
++    try expectPacked(prompt.grouped(&e, &ch, 6, &.{ half, q }, &.{ 0x1000, 0x1000 }, &.{ 5120, 5120 }, &.{ 0x2000, 0x3000 }, &.{ 128, 1536 }, &.{ .f32, .bf16 }), .{ .{ dk.gemv, params.DenseGemv }, .{ lg.rot_many, params.Exl3RotMany }, .{ gl, params.Exl3GLinear } });
++}
++
+ test "every launcher packs exactly the parameter list its kernel is bound with" {
+     const saved = gpu.launch.before;
+     defer gpu.launch.before = saved;
+@@ -537,7 +589,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with"
+     // dense.hip, on a dense pack's shapes (wo_b's rank slice [5120, 4096]; the shared expert's 1152)
+     const dk: dense_mod.Kernels = .{ .gemv = fake(&n), .swiglu = fake(&n), .edit = fake(&n) };
+     const dl: @import("weights.zig").Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 5120, .k2 = 0, .dense = 0x10000 };
+-    try expectPacked(dense_mod.gemv(&dk, s, dl, 0x1000, 4096, 0x2000, 5120, 6, true), .{.{ dk.gemv, p.DenseGemv }});
++    try expectPacked(dense_mod.gemv(&dk, s, dl, 0x1000, 4096, 0x2000, 5120, 6, .add_f32), .{.{ dk.gemv, p.DenseGemv }});
+     try expectPacked(dense_mod.swiglu(&dk, s, 0x1000, 0x2000, 1152, 0x3000, 1152, 6, 1152, 10.0), .{.{ dk.swiglu, p.DenseSwiglu }});
+     // the edit (edit.zig) of a block's wo_b output in place, and of its shared down's added to the MoE sum
+     try expectPacked(dense_mod.edit(&dk, s, .{ .r = 0x1000, .g = 0x2000, .alpha = 6.0 }, 0x3000, 5120, 0x3000, 5120, 5120, 6, false), .{.{ dk.edit.?, p.DenseEdit }});
+@@ -657,6 +709,13 @@ test "coverage names each missing specialization the weights reach, once" {
+     var layers = [_]weights.Layer{.{ .idx = 0, .ratio = 4, .wq_a = lin(8), .wq_b = lin(10), .wkv = lin(12), .wo_a = .{ lin(16), lin(16), lin(16), lin(16) }, .wo_b = lin(8), .experts = ex }};
+     var w: weights.Weights = .{ .gpa = std.testing.allocator, .head = lin(16), .layers = &layers };
+     try coverage(&w, &pf, &lg, &xk);
++    try std.testing.expect(!dense_mod.required(&layers[0]));
++    inline for (.{ "comp_wkv", "comp_wgate", "idx_wk", "engram_wkv" }) |field| {
++        @field(layers[0], field) = .{ .words = 0, .suh = 0, .svh = 0, .k = 512, .n = 128, .k2 = 0, .dense = 0x10000 };
++        try std.testing.expect(dense_mod.required(&layers[0]));
++        try coverage(&w, &pf, &lg, &xk);
++        @field(layers[0], field) = null;
++    }
+     // a K2 the kit lacks on two linears: four misses (glinear and unpack each), two specializations named
+     layers[0].wq_b = lin(6);
+     layers[0].wkv = lin(6);
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index 8be140d..28c7997 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -297,7 +297,7 @@ fn markEnds(marks: []const u32, at: usize) bool {
+ }
+ 
+ /// Room left past a kept state's extent while placements fit so, for its conversation's next turn to resume in place.
+-pub const growth_rows = 16 * model.chunk_rows;
++pub const growth_rows = 8 * model.chunk_rows;
+ 
+ /// The first fit of `size` clear of `live` and of kept extents ([base, at, end] each) plus growth_rows, else of their
+ /// extents, else of their rows.
+@@ -635,7 +635,7 @@ pub const Snap = struct {
+ };
+ 
+ /// Kept states this long or longer say so in the log when they go stale (their prompts then run again from 0).
+-const note_rows = 32 * model.chunk_rows;
++const note_rows = 16 * model.chunk_rows;
+ 
+ fn noteStale(sn: *const Snap, why: []const u8) void {
+     if (sn.at >= note_rows) std.log.info("dsv41: the kept state of {d} tokens at {d} goes stale: {s}", .{ sn.at, sn.base, why });
+@@ -1103,7 +1103,9 @@ pub const Lanes = struct {
+         }
+         // where this pass keeps states: the cache's marks and its last chunk end before the replay (the served lane's
+         // kept prompt), each at the chunk end at or before it
+-        const last_end = @min(replay, len - 1) / model.chunk_rows * model.chunk_rows;
++        const stride = if (keyed and s.reuse.hook != null and spans.items.len == 0) self.tailStride() else model.chunk_rows;
++        const guarded = if (std.c.getenv("LOCAL_GUARD_TAIL")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
++        const last_end = if (guarded) tail_step.guardedEnd(@min(replay, len - 1), stride) else tail_step.end(@min(replay, len - 1), stride);
+         // sf-disk: a pass that keeps states writes its finished blocks as it goes (diskStream)
+         if (self.passDisk()) |d| d.streaming = d.passing and !d.off and s.reuse.hook != null and last_end >= d.settings.min_tokens;
+         m.fill_seq = seq.items;
+@@ -1203,7 +1205,7 @@ pub const Lanes = struct {
+     fn chunkBegin(self: *Lanes) !ChunkFrame {
+         const f = &self.fill.?;
+         if (f.away) try self.fillResume();
+-        const n = @min(model.chunk_rows, f.len - f.start);
++        const n = if (self.tailStride() < model.chunk_rows) tail_step.rows(f.start, f.len, f.last_end) else @min(model.chunk_rows, f.len - f.start);
+         const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n) };
+         if (try self.begin(.fill_chunk)) {
+             try cf.write(&self.wire, self.gpa);
+@@ -1483,12 +1485,19 @@ pub const Lanes = struct {
+         return true;
+     }
+ 
++    const tail_step = @import("tail_step.zig");
++    fn tailStride(self: *const Lanes) usize {
++        if (self.disk != null or model.chunk_rows != 4096) return model.chunk_rows;
++        const opt = std.mem.span(std.c.getenv("LOCAL_SF_TAIL") orelse return model.chunk_rows);
++        return tail_step.parse(opt);
++    }
++
+     /// Why a kept state does not restore for `len` tokens (null: live, not stale, at a chunk end before the replay).
+     fn refusal(self: *const Lanes, sn: *const Snap, len: usize) ?Refusal {
+         if (std.mem.indexOfScalar(*Snap, self.snaps.items, @constCast(sn)) == null) return .dropped;
+         if (sn.stale) return .stale;
+         if (sn.at == 0 or sn.at >= len) return .short;
+-        if (sn.at % model.chunk_rows != 0) return .off_chunk;
++        if (sn.at % self.tailStride() != 0) return .off_chunk;
+         if (sn.at > len -| self.m.cfg.window) return .near_end;
+         return null;
+     }
+@@ -1630,7 +1639,7 @@ pub const Lanes = struct {
+         const self = of(ptr);
+         const s: *const lanes.Stream = @ptrCast(@alignCast(owner orelse return error.NoStream));
+         const l = self.streams.getPtr(s) orelse return error.UnknownStream;
+-        if (at == 0 or at % model.chunk_rows != 0 or at > s.prompt_len -| self.m.cfg.window) return error.NotAChunkEnd;
++        if (at == 0 or at % self.tailStride() != 0 or at > s.prompt_len -| self.m.cfg.window) return error.NotAChunkEnd;
+         const key = keyOf(s) orelse return error.NoCacheKey; // (a prompt with images and no key keeps nothing)
+         const sn = try self.gpa.create(Snap);
+         errdefer self.gpa.destroy(sn);
+@@ -3469,11 +3478,11 @@ fn chunkPictures(m: *const Model, start: usize, n: usize) ![2]usize {
+     return got;
+ }
+ 
+-/// The rig with an image pass of 8,704 tokens on slot 1: pauses 2,048-6,144 inside a picture, 8,192 before one.
++/// Pause inside a picture at each of the first three chunk boundaries, before one at the fourth.
+ const ImageRig = struct {
+     const c = model.chunk_rows;
+     const len = 4 * c + 512;
+-    const spans = [_]Span{ .{ .at = 1000, .len = 1500, .row = 0 }, .{ .at = 3500, .len = 1000, .row = 1500 }, .{ .at = 5000, .len = 1500, .row = 2500 }, .{ .at = 8300, .len = 300, .row = 4000 } };
++    const spans = [_]Span{ .{ .at = c - 1048, .len = 1500, .row = 0 }, .{ .at = 2 * c - 596, .len = 1000, .row = 1500 }, .{ .at = 3 * c - 1144, .len = 1500, .row = 2500 }, .{ .at = 4 * c + 108, .len = 300, .row = 4000 } };
+     const rows = 4300; // (three fill_images frames of 16-byte rows)
+     /// What the cut-in's line says at each pause: picture tokens ahead, and inside a picture.
+     const ahead = [4][2]usize{ .{ 3252, 1 }, .{ 2204, 1 }, .{ 656, 1 }, .{ 300, 0 } };
+@@ -3503,7 +3512,7 @@ const ImageRig = struct {
+         t.m0.fan = .{};
+         t.m0.fan.links[0] = .{ .fd = t.sv[0] };
+         t.ln = .{ .gpa = gpa, .m = &t.m0, .peer = t.m0.fan.links[0] };
+-        t.buf = try gpa.alloc(u8, 1 << 16);
++        t.buf = try gpa.alloc(u8, 32 * c);
+         t.r1 = .{ .m = &t.m1, .disk = null, .peer = .{ .fd = t.sv[1] }, .buf = t.buf };
+         t.long.images = &t.imgs;
+         t.long.prompt_len = len;
+diff --git a/zig/src/families/dsv41/layer_main.zig b/zig/src/families/dsv41/layer_main.zig
+index 6c9c907..44de746 100644
+--- a/zig/src/families/dsv41/layer_main.zig
++++ b/zig/src/families/dsv41/layer_main.zig
+@@ -638,6 +638,7 @@ pub fn main(init: std.process.Init) !u8 {
+     const aux_which: dsv41.tri_aux.Which = if (gpu.backend == .hip) try dsv41.tri_aux.Which.fromEnv() else .triton;
+     var aux_name: [32]u8 = undefined;
+     var aux: dsv41.tri_aux.Aux = .{};
++    var dk: ?dsv41.dense.Kernels = null;
+     // the rounds' mixes without the side work (TF_DS_HC_INLINE or --hc-inline, as the server: Round.useSide refuses it)
+     dsv41.tri_hc.inline_mix = try dsv41.tri_hc.inlineSetting(hc_inline);
+ 
+@@ -715,6 +716,10 @@ pub fn main(init: std.process.Init) !u8 {
+         lg = try dsv41.hip_load.exl3Linear(kit);
+         exk = try dsv41.hip_load.exl3Experts(kit);
+         try dsv41.hip_load.coverage(&w, &pf, &lg, &exk);
++        dk = try dsv41.hip_load.dense(kit);
++        if (dk == null) for (w.layers) |*lay| {
++            if (dsv41.dense.required(lay)) return error.MissingKernel;
++        };
+         aux = try dsv41.hip_load.aux(kit, aux_which);
+         try w_out.print("{{\"rank\": {d}, \"aux\": \"{s}\"}}\n", .{ rank, aux_which.name(&aux_name) });
+         try w_out.flush();
+@@ -790,7 +795,7 @@ pub fn main(init: std.process.Init) !u8 {
+     // HIP: host bytes reach the device through a pinned staging ring (prompt.upload)
+     var staging: ?gpu.Staging = if (gpu.backend == .hip) try gpu.Staging.init(&driver, 4 << 20) else null;
+     defer if (staging) |*x| x.deinit();
+-    var eng: prompt.Engine = .{ .d = &driver, .s = stream, .t = .{ .set = &set, .stream = stream, .aux = if (gpu.backend == .hip) &aux else null }, .blas = undefined, .comm = &coll_, .pf = &pf, .lin = &lg, .ex = &exk, .ops = &ops, .exact = &ex, .c = &cfg, .w = &w, .world = sp.world, .plain = rope, .compressed = rope_c, .two = if (gpu.features.world4) (if (two) |*t| t else null) else null, .staging = if (staging) |*x| x else null };
++    var eng: prompt.Engine = .{ .d = &driver, .s = stream, .t = .{ .set = &set, .stream = stream, .aux = if (gpu.backend == .hip) &aux else null }, .blas = undefined, .comm = &coll_, .pf = &pf, .lin = &lg, .dk = if (dk) |*k| k else null, .ex = &exk, .ops = &ops, .exact = &ex, .c = &cfg, .w = &w, .world = sp.world, .plain = rope, .compressed = rope_c, .two = if (gpu.features.world4) (if (two) |*t| t else null) else null, .staging = if (staging) |*x| x else null };
+     // TP2 with --rdma: the decode gathers over the RDMA ring (the served lane's), their bytes checked as NCCL's were
+     var tp2_mod: ?gpu.Module = null;
+     defer if (tp2_mod) |*mm| mm.unload();
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index c8dc2e6..7799a3d 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -49,7 +49,7 @@ const Rings2d = if (gpu.features.world4 and gpu.features.verbs_rdma) ring2d.Ring
+ const HipKit = if (gpu.backend == .hip) *gpu.Kit else void;
+ 
+ /// The served prompt chunk (TF_DS_PREFILL_CHUNK): a prompt runs in chunks that start at its multiples.
+-pub const chunk_rows = 2048;
++pub const chunk_rows = 4096;
+ 
+ /// The version of lanes.zig's frames, rank 0 to rank 1 (the handshake compares it): 2 since fill_chunk carries rank 0's
+ /// read-ahead plan; 3 since pass carries draft keys; 5 since a pass may pause; 6 fill_begin's pictures; 7 fill_resume.
+@@ -446,9 +446,9 @@ pub const Model = struct {
+         // the paced L2 prefetch needs its kernel: CUDA's tf_ds_l2_prefetch_kernel, on HIP the kit's exl3.l2_prefetch
+         // (a touch into the 32 MB memory-side cache); a kit without it refuses TF_DS_L2_PREFETCH here
+         if (o.prefetch and m.ops.l2_prefetch == null) return error.NoL2Prefetch;
+-        // a checkpoint with dense projections (a fine-tuned pack's wo_b / shared w2) needs dense.hip's kernels: refused
++        // A checkpoint with any dense projection needs dense.hip's kernels: refused
+         // here, not at its first round (a CUDA build has none)
+-        for (m.w.layers) |lay| if ((lay.wo_b.dense != 0 or (lay.shared != null and lay.shared.?.w2.dense != 0)) and m.dk == null) {
++        for (m.w.layers) |lay| if (dense.required(&lay) and m.dk == null) {
+             std.log.err("layer {d} has a dense projection and the kit has no dense.gemv / dense.swiglu", .{lay.idx});
+             return error.MissingKernel;
+         };
+@@ -1464,15 +1464,15 @@ test "a launch identity is one plan token of at most 16 characters" {
+ test "the handshake names what orders a prompt chunk's gathers: split, zip, chunk rows, phase timer, frames" {
+     var b: [128]u8 = undefined;
+     const frames = std.fmt.comptimePrint("{d}", .{frame_protocol});
+-    try std.testing.expectEqualStrings("prefill_split=256 prefill_zip=true chunk_caps=1024/1024 phase_timer=false frames=" ++ frames, try Model.gatherOrder(&b, 256, true, false));
+-    try std.testing.expectEqualStrings("prefill_split=0 prefill_zip=true chunk_caps=2048/0 phase_timer=true frames=" ++ frames, try Model.gatherOrder(&b, 0, true, true));
++    try std.testing.expectEqualStrings("prefill_split=256 prefill_zip=true chunk_caps=2048/2048 phase_timer=false frames=" ++ frames, try Model.gatherOrder(&b, 256, true, false));
++    try std.testing.expectEqualStrings("prefill_split=0 prefill_zip=true chunk_caps=4096/0 phase_timer=true frames=" ++ frames, try Model.gatherOrder(&b, 0, true, true));
+ }
+ 
+ test "the handshake's plan text is the stock one with sf-disk off, and says disk=1, edit= and image_tokens= only when set" {
+     var gb: [128]u8 = undefined;
+     const gather = try Model.gatherOrder(&gb, 256, true, false);
+     // the stock format, byte for byte (frames= is the protocol number: the disk frames do not change it)
+-    const stock = "drafts=true engram=true graphs=false pool=8192 streams=1 round_rows=16 chunk_rows=2048 replay_floor=false aux=hip prefill_split=256 prefill_zip=true chunk_caps=1024/1024 phase_timer=false frames=" ++
++    const stock = "drafts=true engram=true graphs=false pool=8192 streams=1 round_rows=16 chunk_rows=4096 replay_floor=false aux=hip prefill_split=256 prefill_zip=true chunk_caps=2048/2048 phase_timer=false frames=" ++
+         std.fmt.comptimePrint("{d}", .{frame_protocol}) ++
+         " engram_rows=true deploy=70cfb8c bundle=c178a012 conf=abcd kv=win-fp8qd,cmp-fp4,idx-fp4 strict=true";
+     var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = false, .pool = 8192, .streams = 1, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = gather, .engram_rows = true, .deploy = "70cfb8c", .bundle = "c178a012", .conf = "abcd", .strict = true, .disk = false };
+@@ -1513,7 +1513,7 @@ test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and
+     const di = @import("disk_identity.zig");
+     var gb: [128]u8 = undefined;
+     const gather = try Model.gatherOrder(&gb, 256, true, false);
+-    const stock = "drafts=true engram=true graphs=true pool=8192 streams=4 round_rows=16 chunk_rows=2048 replay_floor=false aux=hip prefill_split=256 prefill_zip=true chunk_caps=1024/1024 phase_timer=false frames=" ++
++    const stock = "drafts=true engram=true graphs=true pool=8192 streams=4 round_rows=16 chunk_rows=4096 replay_floor=false aux=hip prefill_split=256 prefill_zip=true chunk_caps=2048/2048 phase_timer=false frames=" ++
+         std.fmt.comptimePrint("{d}", .{frame_protocol}) ++
+         " engram_rows=true deploy=70cfb8c bundle=c178a012 conf=abcd kv=win-fp8qd,cmp-fp4,idx-fp4 strict=false disk=1";
+     var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = true, .pool = 8192, .streams = 4, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = gather, .engram_rows = true, .deploy = "70cfb8c", .bundle = "c178a012", .conf = "abcd", .strict = false, .disk = true };
+@@ -1561,4 +1561,4 @@ test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and
+     // the namespace's directory name (pd.namespaceOf) differs too
+     const pd = @import("core").prompt_disk;
+     try std.testing.expect(!std.mem.eql(u8, &pd.namespaceOf(id_off), &pd.namespaceOf(id_on)));
+-}
++}
+\ No newline at end of file
+diff --git a/zig/src/families/dsv41/plan.zig b/zig/src/families/dsv41/plan.zig
+index fee6ad3..82037a8 100644
+--- a/zig/src/families/dsv41/plan.zig
++++ b/zig/src/families/dsv41/plan.zig
+@@ -92,12 +92,15 @@ pub const Split = struct {
+ 
+ pub const ExpertParts = struct { half: [2]usize, gu: [2]usize, dcols: ?[2]usize };
+ 
+-/// The blocks whose attn.wo_b and ffn.shared_experts.w2 the checkpoint stores dense (a `.weight` tensor, bf16 [N, K],
+-/// in place of the EXL3 parts: a dense pack's layers 10-36): bit i for block i (a DSpark stage j is
+-/// block layers + j). checkpoint.denseOf reads it off the shards; the EXL3 pack has none.
++/// One bit per block (DSpark stage j is layers + j) with a dense [N, K] weight instead of EXL3.
++/// wo_b and shared_w2 are BF16; Mia compressor, indexer and Engram projections are F16.
+ pub const Dense = struct {
+     wo_b: u64 = 0,
+     shared_w2: u64 = 0,
++    comp_wkv: u64 = 0,
++    comp_wgate: u64 = 0,
++    idx_wk: u64 = 0,
++    engram_wkv: u64 = 0,
+ 
+     pub fn has(set: u64, i: usize) bool {
+         return i < 64 and (set >> @intCast(i)) & 1 != 0;
+@@ -152,10 +155,15 @@ const Builder = struct {
+         }
+     }
+ 
+-    /// A dense projection's slice: `prefix|cols|rows|dense`, bf16 [N, K] of its output columns (N) and input rows (K).
+-    fn dense(b: *Builder, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !void {
++    /// A dense projection's slice: `prefix|cols|rows|dense`, [N, K] of its output columns (N) and input rows (K).
++    fn dense(b: *Builder, dtype: DType, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !void {
+         var buf: [256]u8 = undefined;
+-        try b.out.append(b.a, .{ .key = try b.a.dupe(u8, try partKey(&buf, prefix, cols, rows, "dense")), .dtype = .bf16 });
++        try b.out.append(b.a, .{ .key = try b.a.dupe(u8, try partKey(&buf, prefix, cols, rows, "dense")), .dtype = dtype });
++    }
++
++    fn projection(b: *Builder, fp16: bool, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize, k: ?usize, n: ?usize) !void {
++        if (fp16) return b.dense(.f16, prefix, cols, rows);
++        return b.exl3(prefix, cols, rows, k, n);
+     }
+ 
+     fn fmt(b: *Builder, comptime f: []const u8, args: anytype) ![]const u8 {
+@@ -184,18 +192,18 @@ fn block(b: *Builder, c: Config, s: Split, p: []const u8, i: usize, experts: usi
+         try b.exl3(try b.fmt("{s}.attn.wo_a.slice.{d}", .{ p, g }), null, null, c.heads / c.o_groups * c.head_dim, c.o_lora);
+     }
+     if (Dense.has(dn.wo_b, i)) {
+-        try b.dense(try b.fmt("{s}.attn.wo_b", .{p}), s.woBCols(c), s.range(gl * c.o_lora));
++        try b.dense(.bf16, try b.fmt("{s}.attn.wo_b", .{p}), s.woBCols(c), s.range(gl * c.o_lora));
+     } else try b.exl3(try b.fmt("{s}.attn.wo_b", .{p}), s.woBCols(c), s.range(gl * c.o_lora), null, d);
+     if (c.kv_sources.has(i)) {
+-        try b.exl3(try b.fmt("{s}.attn.compressor.wkv", .{p}), null, null, d, null);
++        try b.projection(Dense.has(dn.comp_wkv, i), try b.fmt("{s}.attn.compressor.wkv", .{p}), null, null, d, null);
+         try b.plain(try b.fmt("{s}.attn.compressor.norm.weight", .{p}), null);
+-        if (c.ratios[i] > 1) try b.exl3(try b.fmt("{s}.attn.compressor.wgate", .{p}), null, null, d, null);
++        if (c.ratios[i] > 1) try b.projection(Dense.has(dn.comp_wgate, i), try b.fmt("{s}.attn.compressor.wgate", .{p}), null, null, d, null);
+     }
+     if (c.index_sources.has(i)) {
+         try b.exl3(try b.fmt("{s}.attn.indexer.wq_b", .{p}), null, null, c.q_lora, null);
+         try b.plain(try b.fmt("{s}.attn.indexer.weights_proj.weight", .{p}), .f32);
+         if (c.kv_sources.has(i)) {
+-            try b.exl3(try b.fmt("{s}.attn.indexer.wk", .{p}), null, null, c.head_dim, c.index_head_dim);
++            try b.projection(Dense.has(dn.idx_wk, i), try b.fmt("{s}.attn.indexer.wk", .{p}), null, null, c.head_dim, c.index_head_dim);
+             try b.plain(try b.fmt("{s}.attn.indexer.k_norm.weight", .{p}), null);
+         }
+     }
+@@ -208,11 +216,11 @@ fn block(b: *Builder, c: Config, s: Split, p: []const u8, i: usize, experts: usi
+         try b.exl3(try b.fmt("{s}.w1", .{ep}), xp.gu, null, d, null);
+         try b.exl3(try b.fmt("{s}.w3", .{ep}), xp.gu, null, d, null);
+         if (e == experts and Dense.has(dn.shared_w2, i)) {
+-            try b.dense(try b.fmt("{s}.w2", .{ep}), xp.dcols, xp.half);
++            try b.dense(.bf16, try b.fmt("{s}.w2", .{ep}), xp.dcols, xp.half);
+         } else try b.exl3(try b.fmt("{s}.w2", .{ep}), xp.dcols, xp.half, null, d);
+     }
+     if (c.engram_layers.has(i)) {
+-        try b.exl3(try b.fmt("{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)), null, null);
++        try b.projection(Dense.has(dn.engram_wkv, i), try b.fmt("{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)), null, null);
+         try b.plain(try b.fmt("{s}.engram.q_weight", .{p}), .f32);
+         try b.plain(try b.fmt("{s}.engram.k_weight", .{p}), .f32);
+     }
+diff --git a/zig/src/families/dsv41/prompt.zig b/zig/src/families/dsv41/prompt.zig
+index 3c21124..5447394 100644
+--- a/zig/src/families/dsv41/prompt.zig
++++ b/zig/src/families/dsv41/prompt.zig
+@@ -491,7 +491,7 @@ pub const Chunk = struct {
+             }
+             for (ls) |ol| {
+                 const l = ol orelse continue;
+-                if (l.dense != 0) continue; // (hipBLAS reads it as it is)
++                if (l.dense != 0) continue; // GEMV and hipBLAS read dense weights directly
+                 max_xk = @max(max_xk, l.k);
+                 max_kn = @max(max_kn, @as(usize, l.k) * l.n);
+             }
+@@ -644,12 +644,24 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
+     if (m == 0 or m > 128 or ls.len > 8) return error.NotADecodeWindow;
+     var calls: [8]exl3_linear.Call = undefined;
+     var off: usize = 0;
++    var count: usize = 0;
+     for (ls, 0..) |l, i| {
+-        calls[i] = .{ .layer = l, .x = xs[i], .ldx = @intCast(ldxs[i]), .x_dtype = .bf16, .xh = ch.gxh + off * 2, .y = outs[i], .ldy = @intCast(ldos[i]), .y_dtype = types[i], .counters = try counterOf(ch, l) };
++        if (l.dense != 0) {
++            const out: dense.Output = switch (types[i]) {
++                .bf16 => .bf16,
++                .f32 => .f32,
++                .f16 => return error.UnsupportedDType,
++            };
++            try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, l, xs[i], ldxs[i], outs[i], ldos[i], m, out);
++            continue;
++        }
++        calls[count] = .{ .layer = l, .x = xs[i], .ldx = @intCast(ldxs[i]), .x_dtype = .bf16, .xh = ch.gxh + off * 2, .y = outs[i], .ldy = @intCast(ldos[i]), .y_dtype = types[i], .counters = try counterOf(ch, l) };
++        count += 1;
+         off += m * l.k;
+     }
+-    try exl3_linear.rotMany(e.lin, e.s, calls[0..ls.len], m, true);
+-    try exl3_linear.glinear(e.lin, e.s, calls[0..ls.len], m, ch.gz, true, true);
++    if (count == 0) return;
++    try exl3_linear.rotMany(e.lin, e.s, calls[0..count], m, true);
++    try exl3_linear.glinear(e.lin, e.s, calls[0..count], m, ch.gz, true, true);
+ }
+ 
+ /// Exl3Group.rotated on m rows already rotated into each call's xh (a kernel that folds the rotation in wrote them):
+@@ -800,8 +812,9 @@ pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
+ /// mm(layer, x, out_dtype) of m rows: the prompt GEMM beyond 128 rows, the layer's own group (GROUPED) up to 128.
+ fn mmRows(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x: u64, ldx: usize, out: u64, out_type: tri_markov.OutType, os: usize) !void {
+     if (l.dense != 0) {
+-        // a dense projection (fp32 out: wo_b, the shared expert's down): hipBLAS for every prompt chunk
+-        if (out_type != .fp32) return error.UnsupportedDType;
++        // Mixed FP16 weights and bf16 inputs cannot use the all-bf16 hipBLAS path.
++        if (l.fp16 or out_type == .bf16)
++            return dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, l, x, ldx, out, os, m, if (out_type == .bf16) .bf16 else .f32);
+         return dense.gemm(e.blas, l, x, ldx, out, os, m, false);
+     }
+     if (m > 128) return exl3_prefill.matmul(e.pf, e.t, ch.ws, l, x, .bf16, ldx, out, out_type, os, m);
+@@ -1236,7 +1249,7 @@ pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x
+         } else try mm(e, ch, sh.w2, b.h, iw, b.y, .fp32, d);
+         return dense.edit(dk, e.s, ed, b.y, d, out, d, d, n, true);
+     }
+-    if (window) return dense.gemv(dk, e.s, sh.w2, b.h, iw, out, d, n, true);
++    if (window) return dense.gemv(dk, e.s, sh.w2, b.h, iw, out, d, n, .add_f32);
+     try dense.gemm(e.blas, sh.w2, b.h, iw, out, d, n, true);
+ }
+ 
+@@ -1555,6 +1568,20 @@ fn engramPeer(e: *const Engine, li: usize) ?weights.Linear {
+     return if (j < e.engram_peer.len) e.engram_peer[j] else null;
+ }
+ 
++fn densePeerBytes(local: u32, remote: u32, k: usize, n: usize) usize {
++    return if (local == 2 and remote == 2 and k == 3072 and n == 12800) k * n * 2 else 0;
++}
++
++test "FP16 Engram rows require mutual agreement and exact TP2 shape" {
++    try std.testing.expectEqual(@as(usize, 75 << 20), densePeerBytes(2, 2, 3072, 12800));
++    for ([_]u32{ 0, 1, 3 }) |other| {
++        try std.testing.expectEqual(0, densePeerBytes(2, other, 3072, 12800));
++        try std.testing.expectEqual(0, densePeerBytes(other, 2, 3072, 12800));
++    }
++    try std.testing.expectEqual(0, densePeerBytes(2, 2, 3072, 25600));
++    try std.testing.expectEqual(0, densePeerBytes(2, 2, 6144, 12800));
++}
++
+ /// engramHalves' rows exchange (model.zig, TF_DS_ENGRAM_ROWS): each rank keeps the peer's projection of its own column
+ /// half, gathered once here: the peer's strips of these columns, their svh and the peer's suh (and k, n, k2, plan_n), so
+ /// a half's phase 0 moves its n x K bf16 rows instead of n x en / 2 fp32 projections. Both ranks reach the same choice:
+@@ -1563,6 +1590,9 @@ fn engramPeer(e: *const Engine, li: usize) ?weights.Linear {
+ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
+     const r: usize = e.comm.rank;
+     const ne = @min(2, e.c.engram_layers.slice().len);
++    const allow_dense = if (std.c.getenv("TF_DS_FP16_PEER")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
++    const part: usize = 3 << 20;
++    var staging: ?u64 = null;
+     for (e.c.engram_layers.slice()[0..ne], 0..) |li16, j| {
+         const li: usize = li16;
+         const ew = e.w.layers[li].engram_wkv orelse continue;
+@@ -1575,7 +1605,7 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
+         const Hdr = extern struct { k: u32, n: u32, k2: u32, plan_n: u32, dense: u32, bytes: u32, pad: [58]u32 = @splat(0) };
+         const hb = @sizeOf(Hdr);
+         const bytes = hb + wb + vb + ub;
+-        const hdr: Hdr = .{ .k = ew.k, .n = mine.n, .k2 = ew.k2, .plan_n = mine.plan_n, .dense = @intFromBool(ew.dense != 0), .bytes = @intCast(bytes) };
++        const hdr: Hdr = .{ .k = ew.k, .n = mine.n, .k2 = ew.k2, .plan_n = mine.plan_n, .dense = if (allow_dense and ew.fp16 and ew.dense != 0) 2 else @intFromBool(ew.dense != 0), .bytes = @intCast(bytes) };
+         const hbuf = try a.take(2 * hb);
+         try upload(e, hbuf + r * hb, &hdr, hb);
+         try e.comm.allGather(.at(.prompt_engram, li), hbuf + r * hb, hbuf, hb / 4, .u32, e.s);
+@@ -1583,10 +1613,32 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
+         var hs: [2]Hdr = undefined;
+         try gpu.copyD2H(e.d, std.mem.asBytes(&hs), hbuf);
+         const ph = hs[1 - r];
+-        if (ph.k != hdr.k or ph.k2 != hdr.k2 or ph.n != hdr.n or ph.bytes != hdr.bytes or ph.dense != 0 or hdr.dense != 0) continue;
++        if (ph.k != hdr.k or ph.k2 != hdr.k2 or ph.n != hdr.n or ph.bytes != hdr.bytes) continue;
+         // a row's rows (world x K bf16) and peer projection (en / 2 fp32) within phase 0's en fp32, the alignment's 256
+         // bytes spare
+         if (2 * @as(usize, ew.k) * 2 + @as(usize, ew.n) / 2 * 4 + 256 > @as(usize, ew.n) * 4) continue;
++        if (ph.dense != 0 or hdr.dense != 0) {
++            // Dense FP16: cache the other rank's weights for our output columns once.
++            // Use bounded gathers, in stream order, and leave the existing row sum unchanged.
++            const len = densePeerBytes(hdr.dense, ph.dense, ew.k, mine.n);
++            if (len == 0) continue;
++            if (staging == null) staging = try a.take(2 * part);
++            const scratch = staging.?;
++            var remote = mine;
++            remote.dense = try a.take(len);
++            var off: usize = 0;
++            while (off < len) : (off += part) {
++                const size = @min(part, len - off);
++                const send = scratch + r * size;
++                try gpu.copyD2DAsync(e.d, e.s.handle, send, mine.dense + off, size);
++                try e.comm.allGather(.at(.prompt_engram, li), send, scratch, size / 4, .u32, e.s);
++                try gpu.copyD2DAsync(e.d, e.s.handle, remote.dense + off, scratch + (1 - r) * size, size);
++            }
++            try e.s.synchronize();
++            e.engram_peer[j] = remote;
++            std.log.info("FP16 peer layer {d}: {d} bytes, exchanging input rows", .{ li, len });
++            continue;
++        }
+         const buf = try a.take(2 * bytes);
+         const own = buf + r * bytes;
+         try gpu.copyD2DAsync(e.d, e.s.handle, own, hbuf + r * hb, hb);
+@@ -1600,12 +1652,17 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
+     }
+ }
+ 
+-/// Column half `half` of a linear (N a multiple of 256): its 128-column strips' words and its svh, with the whole
++/// Column half `half`: contiguous dense rows, or EXL3 strips and svh (N a multiple of 256) with the whole
+ /// linear's decode plan (plan_n), so each column is computed exactly as by the whole.
+ fn colHalf(l: weights.Linear, half: usize) weights.Linear {
+-    const s = exl3_linear.strides(l);
+     const hn = l.n / 2;
+     var p = l;
++    if (l.dense != 0) {
++        p.dense += half * hn * l.k * 2;
++        p.n = hn;
++        return p;
++    }
++    const s = exl3_linear.strides(l);
+     p.words = l.words + half * (hn / 128) * @as(u64, @intCast(s[1])) * 4;
+     p.svh = l.svh + half * hn * 2;
+     p.n = hn;
+@@ -1613,6 +1670,14 @@ fn colHalf(l: weights.Linear, half: usize) weights.Linear {
+     return p;
+ }
+ 
++test "dense Engram halves select contiguous output rows" {
++    const l: weights.Linear = .{ .k = 512, .n = 1024, .dense = 0x10000, .k2 = 0, .words = 0, .suh = 0, .svh = 0 };
++    try std.testing.expectEqual(l.dense, colHalf(l, 0).dense);
++    const right = colHalf(l, 1);
++    try std.testing.expectEqual(l.n / 2, right.n);
++    try std.testing.expectEqual(l.dense + right.n * l.k * 2, right.dense);
++}
++
+ /// A profile's clock after the stream drains (prompt Engram split).
+ fn pstamp(e: *const Engine, eh: *const EngramHost) u64 {
+     e.s.synchronize() catch {};
+diff --git a/zig/src/families/dsv41/round.zig b/zig/src/families/dsv41/round.zig
+index e71b590..786607f 100644
+--- a/zig/src/families/dsv41/round.zig
++++ b/zig/src/families/dsv41/round.zig
+@@ -582,7 +582,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
+     const ring = rings[li];
+     const ring_rows = c.window + ring_extra;
+     const pos = rd.pos;
+-    // attn_in: wq_a, wkv and (a kv source of a compressed layer) the compressor's, one group
++    // attn_in: grouped runs native compressor weights separately, keeping the EXL3 linears together
+     const has_comp = ratio != 0 and lay.comp_wkv != null;
+     const ck_dt: exl3_linear.DType = if (ratio == 1) .bf16 else .f32;
+     {
+@@ -798,13 +798,19 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
+     if (two2d(e)) |tw| try round2d.woExchange(tw, e, rd.xb, R); // 2D: the column partner's half of wo_b's input rows
+     try rd.mark(e, .a_x);
+     if (dense_wo_b) {
+-        try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, rd.u, uw, rd.attnOut(e), c.hidden, R, false);
++        try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, rd.u, uw, rd.attnOut(e), c.hidden, R, .f32);
+     } else {
+         var cb_call = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xb, .y = rd.attnOut(e), .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
+         try prompt.groupedRotated(e, ch, R, &cb_call);
+     }
+     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
+     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, rd.attnOut(e), c.hidden, rd.attnOut(e), c.hidden, c.hidden, R, false);
++    if (!lateFetch(e, rd)) try prefetchAfterAttn(e, rd, li);
++}
++
++fn prefetchAfterAttn(e: *const Engine, rd: *Round, li: usize) !void {
++    const lay = e.w.layers[li];
++    const c = e.c;
+     // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's gate
+     try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, prefetch_budget / 2);
+ }
+@@ -836,6 +842,11 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
+         try rd.mark(e, .m_x);
+         try exl3_experts2d.decodeDown(e.ex, e.s, lay.experts, ch.xsd, tw.xd_full, rd.pick, rd.mw, rd.pm, R);
+     } else try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit);
++    if (!lateFetch(e, rd)) try prefetchAfterMoe(e, rd, li);
++}
++
++fn prefetchAfterMoe(e: *const Engine, rd: *Round, li: usize) !void {
++    const c = e.c;
+     // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
+     // 4 MiB of its wkv), after the last layer the head
+     if (li + 1 < e.w.layers.len) {
+@@ -848,7 +859,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
+     } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, prefetch_budget);
+ }
+ 
+-/// An EXL3 linear's words: their first byte and length (k * n values of k2 / 2 bits); a dense one's bf16 weight.
++/// An EXL3 linear's words: their first byte and length (k * n values of k2 / 2 bits); a dense one's bf16 or fp16 weight.
+ fn linearBytes(l: weights.Linear) [2]u64 {
+     if (l.dense != 0) return .{ l.dense, @as(u64, l.k) * l.n * 2 };
+     return .{ l.words, @as(u64, l.k) * l.n * l.k2 / 16 };
+@@ -1106,7 +1117,14 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
+         try Probe.check(probe, .attn_out, l, rd.attnOut(e));
+         // an index layer's selection: int64 [R, kk], -1 past each row's visible entries
+         if (lay.ratio != 0 and lay.idx_wq_b != null and rd.kk > 0) try Probe.dump(probe, "Ref.indexer.cidx", l, rd.cidx, &.{ @intCast(R), @intCast(rd.kk) }, "int64");
+-        if (two2d(e)) |tw| try tw.quarters(e, rd.pa, rd.ga, R, tw.ow, 4) else try e.gatherF32(rd.attnOut(e), rd.ga, R * d, .at(.round_attn, l));
++        if (two2d(e)) |tw| try tw.quarters(e, rd.pa, rd.ga, R, tw.ow, 4) else if (lateFetch(e, rd)) {
++            const tx = try e.comm.gatherBegin(.at(.round_attn, l), rd.attnOut(e), rd.ga, R * d, .f32, e.s);
++            prefetchAfterAttn(e, rd, l) catch |err| {
++                e.comm.gatherEnd(tx, e.s) catch {};
++                return err;
++            };
++            try e.comm.gatherEnd(tx, e.s);
++        } else try e.gatherF32(rd.attnOut(e), rd.ga, R * d, .at(.round_attn, l));
+         try rd.mark(e, .gather_a);
+         try Probe.check(probe, .attn_gather, l, rd.ga);
+         pending = rd.ga;
+@@ -1119,7 +1137,14 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
+         try Probe.check(probe, .route_in, l, rd.gl);
+         try Probe.check(probe, .route_pick, l, rd.pick);
+         try Probe.check(probe, .route_wts, l, rd.mw);
+-        if (two2d(e)) |tw| try tw.quarters(e, rd.pm, rd.gm, R, tw.dw, 4) else try e.gatherF32(rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
++        if (two2d(e)) |tw| try tw.quarters(e, rd.pm, rd.gm, R, tw.dw, 4) else if (lateFetch(e, rd)) {
++            const tx = try e.comm.gatherBegin(.at(.round_moe, l), rd.moeOut(e), rd.gm, R * d, .f32, e.s);
++            prefetchAfterMoe(e, rd, l) catch |err| {
++                e.comm.gatherEnd(tx, e.s) catch {};
++                return err;
++            };
++            try e.comm.gatherEnd(tx, e.s);
++        } else try e.gatherF32(rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
+         try rd.mark(e, .gather_m);
+         if (rd.clk_layers) try rd.clock(e, @intCast(64 + l));
+         try Probe.check(probe, .moe_gather, l, rd.gm);
+@@ -1265,3 +1290,8 @@ test "TF_DS_HC_INLINE: a round's mixes hand hcPre2 no sink, and the side stream
+     var rd: Round = undefined;
+     try std.testing.expectError(error.HcInlineHasNoSide, rd.useSide(undefined));
+ }
++
++// Queue the transmit copy before forking the independent weight prefetch.
++fn lateFetch(e: *const Engine, rd: *Round) bool {
++    return gpu.backend == .hip and e.world == 2 and rd.pf != null and rd.r <= 8 and two2d(e) == null;
++}
+diff --git a/zig/src/families/dsv41/tail_step.zig b/zig/src/families/dsv41/tail_step.zig
+new file mode 100644
+index 0000000..58ca245
+--- /dev/null
++++ b/zig/src/families/dsv41/tail_step.zig
+@@ -0,0 +1,97 @@
++const std = @import("std");
++pub fn end(replay: usize, stride: usize) usize {
++    return replay / stride * stride;
++}
++pub fn rows(start: usize, len: usize, last: usize) usize {
++    const stop = if (start < last) last else len;
++    // Keep K8 replay cuts but let the interior use both halves.
++    const width: usize = if (start < last) 4096 else 2048;
++    return @min(width - start % width, stop - start);
++}
++test "last checkpoint before 128-row replay; keep full interior chunks" {
++    try std.testing.expectEqual(@as(usize, 30720), end(32535 - 128, 2048));
++    try std.testing.expectEqual(@as(usize, 31744), end(32535 - 128, 1024));
++    try std.testing.expectEqual(@as(usize, 32256), end(32535 - 128, 512));
++    try std.testing.expectEqual(@as(usize, 0), end(511, 512));
++    try std.testing.expectEqual(@as(usize, 4096), rows(0, 32535, 32256));
++    try std.testing.expectEqual(@as(usize, 1536), rows(30720, 32535, 32256));
++    try std.testing.expectEqual(@as(usize, 279), rows(32256, 32535, 32256));
++    try std.testing.expectEqual(@as(usize, 512), rows(32256, 33047, 32768));
++}
++pub fn parse(opt: []const u8) usize {
++    if (std.mem.eql(u8, opt, "128")) return 128;
++    if (std.mem.eql(u8, opt, "256")) return 256;
++    if (std.mem.eql(u8, opt, "512")) return 512;
++    if (std.mem.eql(u8, opt, "1024")) return 1024;
++    return 2048;
++}
++test "256-token tail opt-in with unchanged default and replay" {
++    try std.testing.expectEqual(@as(usize, 256), parse("256"));
++    try std.testing.expectEqual(@as(usize, 2048), parse("255"));
++    try std.testing.expectEqual(@as(usize, 512), parse("512"));
++    for (128..8193) |len| {
++        const last = end(len - 128, parse("256"));
++        try std.testing.expect(len - last >= 128 and len - last < 384);
++        var pos: usize = 0;
++        while (pos < last) {
++            const n = rows(pos, len, last);
++            try std.testing.expect(n > 0 and n <= 4096 and n % 256 == 0);
++            pos += n;
++        }
++        try std.testing.expectEqual(last, pos);
++    }
++}
++test "wide interior pass keeps last exact checkpoint and replay" {
++    try std.testing.expectEqual(@as(usize, 4096), rows(0, 32535, 32256));
++    try std.testing.expectEqual(@as(usize, 3584), rows(28672, 32535, 32256));
++    try std.testing.expectEqual(@as(usize, 279), rows(32256, 32535, 32256));
++}
++test "128 tail keeps full interior chunks and replay" {
++    try std.testing.expectEqual(@as(usize, 128), parse("128"));
++    for (128..65537) |len| {
++        const last = end(len - 128, parse("128"));
++        try std.testing.expect(len - last >= 128 and len - last < 256);
++        var pos: usize = 0;
++        while (pos < last) {
++            const n = rows(pos, len, last);
++            try std.testing.expect(n > 0 and n <= 4096 and n % 128 == 0);
++            pos += n;
++        }
++        try std.testing.expectEqual(last, pos);
++    }
++}
++pub fn guardedEnd(replay: usize, stride: usize) usize {
++    const x = end(replay, stride);
++    if (stride == 128 and (x < 512 or x % 2048 == 1920 or x % 2048 == 128)) return end(replay, 256);
++    return x;
++}
++test "reject extra checkpoints straddling a pass boundary; retain interior 128 gain" {
++    for ([_]usize{ 276, 8276, 8281, 4096, 4300, 512 }) |len| try std.testing.expectEqual(end(len - 128, 256), guardedEnd(len - 128, 128));
++    for ([_]usize{ 3400, 32533 }) |len| try std.testing.expectEqual(end(len - 128, 128), guardedEnd(len - 128, 128));
++    for (128..65536) |len| {
++        const x = guardedEnd(len - 128, 128);
++        try std.testing.expect(x % 128 == 0 and len - x >= 128 and len - x < 384);
++        try std.testing.expectEqual(end(len - 128, 256), guardedEnd(len - 128, 256));
++    }
++}
++test "legacy replay boundaries with full wide interior and exact resumed passes" {
++    for ([_]usize{ 2099, 2105, 6195, 6201, 10291, 10297 }) |len| {
++        const last = guardedEnd(len - 128, 128);
++        try std.testing.expectEqual(end(len - 128, 256), last);
++        try std.testing.expectEqual(@as(usize, 256), rows(last, len, last));
++    }
++    for (128..65537) |len| {
++        const last = guardedEnd(len - 128, 128);
++        var start: usize = 0;
++        while (start < len) {
++            const n = rows(start, len, last);
++            try std.testing.expect(n > 0 and n <= 4096 and start + n <= len);
++            if (start < last) {
++                try std.testing.expect(start + n <= last);
++            } else {
++                try std.testing.expectEqual(@min(2048 - start % 2048, len - start), n);
++            }
++            start += n;
++        }
++    }
++}
+diff --git a/zig/src/families/dsv41/weights.zig b/zig/src/families/dsv41/weights.zig
+index ba5de51..c35de56 100644
+--- a/zig/src/families/dsv41/weights.zig
++++ b/zig/src/families/dsv41/weights.zig
+@@ -18,9 +18,9 @@ const span_piece = 64 << 20;
+ /// An EXL3 linear in the strips layout: words int32 [N/128, K/16, 8, 8 * bits], fp16 suh [K] and svh [N].
+ /// plan_n: the N its decode plan is made for, when not n: a 2D node's column part of a TP2 slice keeps that slice's
+ /// plan (linear.py pinned plans), so its columns sum in the slice's K order.
+-/// dense: a projection the checkpoint stores as a bf16 weight [N, K] (a fine-tuned pack's wo_b and shared
+-/// w2; checkpoint.zig part "dense"): its rows on the device, words / suh / svh / k2 zero; dense.zig runs it.
+-pub const Linear = struct { words: u64, suh: u64, svh: u64, k: u32, n: u32, k2: u32, plan_n: u32 = 0, dense: u64 = 0 };
++/// dense: a projection the checkpoint stores as a BF16 or native F16 (fp16 = true) weight [N, K] (see
++/// checkpoint.zig part "dense"): its rows on the device, words / suh / svh / k2 zero; dense.zig runs it.
++pub const Linear = struct { words: u64, suh: u64, svh: u64, k: u32, n: u32, k2: u32, plan_n: u32 = 0, dense: u64 = 0, fp16: bool = false };
+ 
+ /// A block's shared expert run alone (its w2 dense, or EXL3 with an edit of its output: not in the grouped experts'
+ /// table): gate and up EXL3 by output columns as the table's entries are split, down by input rows.
+@@ -317,25 +317,43 @@ const Loader = struct {
+         };
+     }
+ 
+-    /// A dense projection's slice (plan.zig Builder.dense: `prefix|cols|rows|dense`, bf16 [N, K]) as it is.
+-    fn dense(L: *Loader, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !Linear {
++    // Mia retains EXL3 on some blocks; prefer it when both representations exist, as denseOf does.
++    fn projection(L: *Loader, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize, k: usize, n: usize) !Linear {
+         var kb: [256]u8 = undefined;
+-        var nb: [256]u8 = undefined;
++        if (L.has(try plan.partKey(&kb, prefix, cols, rows, "tr"))) return L.linear(prefix, cols, rows);
+         const key = try plan.partKey(&kb, prefix, cols, rows, "dense");
++        const layout = try L.denseLayout(key, .f16);
++        if (layout.k != k or layout.n != n) return error.UnexpectedTensor;
++        return L.uploadDense(prefix, key, layout);
++    }
++
++    fn denseLayout(L: *const Loader, key: []const u8, dtype: rank_cache.DType) !Linear {
+         const nk: [2]usize = switch (L.src) {
+             .cache => |c| blk: {
+                 const e = c.index.get(key) orelse return error.MissingEntry;
+-                if (e.rank != 2 or e.dtype != .bf16) return error.UnexpectedTensor;
++                if (e.rank != 2 or e.dtype != dtype) return error.UnexpectedTensor;
+                 break :blk .{ e.shape[0], e.shape[1] };
+             },
+             .shards => |sh| blk: {
+-                const d = try checkpoint.describe(sh, key);
+-                if (d.rank != 2 or d.dtype != .bf16) return error.UnexpectedTensor;
+-                break :blk .{ d.shape[0], d.shape[1] };
++                const e = try checkpoint.describe(sh, key);
++                if (e.rank != 2 or e.dtype != dtype) return error.UnexpectedTensor;
++                break :blk .{ e.shape[0], e.shape[1] };
+             },
+         };
+-        const ptr = try L.upload(try std.fmt.bufPrint(&nb, "{s}.dense", .{prefix}), try L.entry(key));
+-        return .{ .words = 0, .suh = 0, .svh = 0, .k = @intCast(nk[1]), .n = @intCast(nk[0]), .k2 = 0, .dense = ptr };
++        return .{ .words = 0, .suh = 0, .svh = 0, .k = @intCast(nk[1]), .n = @intCast(nk[0]), .k2 = 0, .fp16 = dtype == .f16 };
++    }
++
++    fn dense(L: *Loader, dtype: rank_cache.DType, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !Linear {
++        var kb: [256]u8 = undefined;
++        const key = try plan.partKey(&kb, prefix, cols, rows, "dense");
++        return L.uploadDense(prefix, key, try L.denseLayout(key, dtype));
++    }
++
++    fn uploadDense(L: *Loader, prefix: []const u8, key: []const u8, layout: Linear) !Linear {
++        var nb: [256]u8 = undefined;
++        var result = layout;
++        result.dense = try L.upload(try std.fmt.bufPrint(&nb, "{s}.dense", .{prefix}), try L.entry(key));
++        return result;
+     }
+ 
+     /// A trellis entry's [kt, nt, w16].
+@@ -505,7 +523,7 @@ const Loader = struct {
+             const wp = try std.fmt.bufPrint(&nb, "{s}.attn.wo_b", .{p});
+             var kb: [256]u8 = undefined;
+             lay.wo_b = if (L.has(try plan.partKey(&kb, wp, s.woBCols(c), s.range(gl * c.o_lora), "dense")))
+-                try L.dense(wp, s.woBCols(c), s.range(gl * c.o_lora))
++                try L.dense(.bf16, wp, s.woBCols(c), s.range(gl * c.o_lora))
+             else
+                 try L.linear(wp, s.woBCols(c), s.range(gl * c.o_lora));
+             // an edit applies to the EXL3 weights it was made from, never to a dense pack's
+@@ -518,9 +536,9 @@ const Loader = struct {
+             lay.wo_b.plan_n = @intCast(c.hidden);
+         }
+         if (c.kv_sources.has(i)) {
+-            lay.comp_wkv = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wkv", .{p}), null, null);
++            lay.comp_wkv = try L.projection(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wkv", .{p}), null, null, c.hidden, c.head_dim);
+             lay.comp_norm = try L.plain(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.norm.weight", .{p}), null);
+-            if (c.ratios[i] > 1) lay.comp_wgate = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wgate", .{p}), null, null);
++            if (c.ratios[i] > 1) lay.comp_wgate = try L.projection(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wgate", .{p}), null, null, c.hidden, c.head_dim);
+         }
+         if (c.index_sources.has(i)) {
+             lay.idx_wq_b = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.wq_b", .{p}), null, null);
+@@ -536,7 +554,7 @@ const Loader = struct {
+             }
+             lay.idx_proj_h = try L.upload(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.weights_proj_h", .{p}), L.aux.items);
+             if (c.kv_sources.has(i)) {
+-                lay.idx_wk = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.wk", .{p}), null, null);
++                lay.idx_wk = try L.projection(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.wk", .{p}), null, null, c.head_dim, c.index_head_dim);
+                 lay.idx_k_norm = try L.plain(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.k_norm.weight", .{p}), null);
+             }
+         }
+@@ -557,14 +575,14 @@ const Loader = struct {
+                 .w1 = try L.linear(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w1", .{p}), xp.gu, null),
+                 .w3 = try L.linear(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w3", .{p}), xp.gu, null),
+                 .w2 = if (dense_w2)
+-                    try L.dense(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half)
++                    try L.dense(.bf16, try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half)
+                 else
+                     try L.linear(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half),
+                 .edit = w2_edit,
+             };
+         }
+         if (c.engram_layers.has(i)) {
+-            lay.engram_wkv = try L.linear(try std.fmt.bufPrint(&nb, "{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)));
++            lay.engram_wkv = try L.projection(try std.fmt.bufPrint(&nb, "{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)), s.engramRows(c), if (s.engramCols(c)) |r| r[1] - r[0] else (c.hc + 1) * c.hidden);
+             if (s.pair != null) lay.engram_wkv.?.plan_n = @intCast((c.hc + 1) * c.hidden);
+             var kb: [256]u8 = undefined;
+             const q = try L.gpa.dupe(u8, try L.entry(try plan.plainKey(&kb, try std.fmt.bufPrint(&nb, "{s}.engram.q_weight", .{p}), .f32)));
+@@ -648,6 +666,8 @@ test "rank cache span: entries read whole come back byte for byte, the rest one
+         .{ .key = "middle", .dtype = "uint8", .shape = &.{70001}, .fill = 3 },
+         .{ .key = "last", .dtype = "uint8", .shape = &.{4096}, .fill = 4 },
+         .{ .key = "after", .dtype = "uint8", .shape = &.{9000}, .fill = 5 },
++        .{ .key = "mia", .dtype = "float16", .shape = &.{ 2, 4 }, .fill = 6 },
++        .{ .key = "legacy", .dtype = "bfloat16", .shape = &.{ 2, 4 }, .fill = 7 },
+     });
+     var ix = try rank_cache.open(std.testing.allocator, io, tmp.dir, name);
+     defer ix.deinit();
+@@ -656,6 +676,11 @@ test "rank cache span: entries read whole come back byte for byte, the rest one
+     var L: Loader = .{ .gpa = std.testing.allocator, .d = undefined, .src = .{ .cache = .{ .file = file, .index = &ix, .io = io } }, .w = undefined };
+     defer L.deinit();
+ 
++    const mia = try L.denseLayout("mia", .f16);
++    try std.testing.expect(mia.fp16 and mia.k == 4 and mia.n == 2 and mia.k2 == 0);
++    try std.testing.expect(!(try L.denseLayout("legacy", .bf16)).fp16);
++    try std.testing.expectError(error.UnexpectedTensor, L.denseLayout("legacy", .f16));
++    try std.testing.expectError(error.UnexpectedTensor, L.denseLayout("first", .f16));
+     const first = ix.get("first").?;
+     const last = ix.get("last").?;
+     L.beginSpan(first.offset, last.offset + last.bytes);
