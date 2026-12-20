@@ -2,13 +2,15 @@
 
 This is an experimental **two-machine Linux build**, not a one-click installer. The tested setup used two Minisforum MS-S1 Max PCs (128 GB unified memory and a 2 TB PCIe Gen4 x4 NVMe SSD in each), two direct USB4 cables and a local HTTP server. No RDMA driver or custom firmware is needed for this TCP path. Use dedicated machines or an isolated maintenance window. Keep existing services and their model directories intact.
 
-**Match [K9](K9.md):** Set `PATCH=strixfold-1214-k9.patch`, `QUANT=derisked` and `PROFILE=k9` in the examples below. Keep those settings together: the 4,096-row capacity is compiled in, while guarded checkpoints are enabled by the rank 0 wrapper. Use separate clean checkouts and deployment paths for each build. For [K8 rollback](K8.md), use `PATCH=strixfold-1214-k8.patch`, `QUANT=derisked`, `PROFILE=calibrated`. K7 also uses `calibrated` with its own patch. Never stack patches. Examples default to the original K6 checkpoint and conservative profile.
+**Recommended: [K10](K10.md).** The examples select `PATCH=strixfold-1214-k10.patch`, `QUANT=derisked`, `PROFILE=k10`. Use all three. Allow 640 MiB of pinned proxy memory per node (572 MiB more than K9). The 4,096-row capacity is compiled in; the profile selects guarded checkpoints and 40 MiB transfer slots. The renderer still defaults to `conservative` if you omit `--profile`.
+
+**[K9 rollback](K9.md):** use a separate clean tree, `PATCH=strixfold-1214-k9.patch`, `QUANT=derisked`, `PROFILE=k9`. For K7/K8, use their respective patch and `calibrated`. For original K6, use `strixfold-1214.patch`, `QUANT=original`, `PROFILE=conservative`. Never stack patches or share a deployment directory across builds.
 
 **What was checked (K6):** the published patch applies to the pinned tree and reproduces all 16 modified files hashed in the K6 deployment manifest. The CPU asset-only step generated matching token IDs and verified 1,048,576-row RoPE tables. The config renderer was checked against the upstream shell loader. The original GPU trial used separately staged files and longer RoPE tables. The entire fresh-install sequence below has not been rerun on two blank systems.
 
 ## Choose the checkpoint
 
-The default is the original Mia-AiLab 1214 EXL3. For [DERISKED 2.9 bpw](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw/tree/f5258388af44e7e4bd6f4dbdb39e647887e28b1b), set `QUANT=derisked` instead of `QUANT=original` below and keep that shell through the download. This selects both the lock and its checkpoint manifest before the build. The original DeepSeek 1214 Engram pin stays the same. Use clean directories on both machines, never an existing installation: **the rank-cache filenames are identical but the bytes differ**. Keep the prior bundle and paired configs for rollback. If switching back, stop the trial and restore both together.
+The examples use [DERISKED 2.9 bpw](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw/tree/f5258388af44e7e4bd6f4dbdb39e647887e28b1b). Keep `QUANT=derisked` and the same shell through the download. This selects both the lock and its checkpoint manifest before the build. The original DeepSeek 1214 Engram pin stays the same. Use clean directories on both machines, never an existing installation: **the rank-cache filenames are identical but the bytes differ**. Keep the prior bundle and paired configs for rollback. If switching back, stop the trial and restore both together.
 
 The DERISKED hardware run used separately staged shards and local byte checks, not a clean run of this guide. The alternate pins were checked against the downloaded snapshot metadata. Do not bypass a failed verification. See [results and limitations](DERISKED.md).
 
@@ -34,11 +36,11 @@ df -h ~
 git clone https://github.com/Shoestring-dev/StrixFold.git "$S"
 cd "$S"
 git switch -c mia-1214 89dd6b715f69d6d56035bcca03f87a040d91db54
-PATCH=strixfold-1214.patch  # or strixfold-1214-k7.patch or strixfold-1214-k8.patch or strixfold-1214-k9.patch
+PATCH=strixfold-1214-k10.patch
 git apply --whitespace=nowarn --check "$P/$PATCH"
 git apply --whitespace=nowarn "$P/$PATCH"
 T=$S/tools/dsv41-hip
-QUANT=original  # change to derisked for the alternate checkpoint
+QUANT=derisked
 case "$QUANT" in
   original) pins=$P/inputs ;;
   derisked) pins=$P/inputs/derisked ;;
@@ -130,7 +132,7 @@ Both reports must say `pass`. If a host is using a container, run verification i
 
 ## 5. Configure and run a private trial
 
-Use a fresh checkout of the pinned upstream revision for this patch, not a tree with an earlier patch applied. Rebuild **both** binaries and the matching GPU kit. The generator defaults to `conservative`: parallel narrow FP16 projections, striped Engram processing and peer input exchange. To match the four optimization settings deployed on the original pair, change `PROFILE=conservative` to `PROFILE=combined` below. This also uses the native 2.5-bit expert kernels, which can change prediction scores. Set `PROFILE=calibrated` to add the original pair’s fixed DSpark timings. Use `PROFILE=baseline` to disable the four switches. All profiles include the K6 3-bit prefill change. To undo K6, restore the previous matched binaries and kernel kit on both nodes. See [benchmark notes](PERFORMANCE.md). Always regenerate one config and copy it to both nodes. Stop a running trial before changing its configuration.
+Use a fresh checkout of the pinned upstream revision for this patch, not a tree with an earlier patch applied. Rebuild **both** binaries and the matching GPU kit. The generator defaults to `conservative`: parallel narrow FP16 projections, striped Engram processing and peer input exchange. To match the four optimization settings deployed on the original pair, use `PROFILE=combined` with the original patch. This also uses the native 2.5-bit expert kernels, which can change prediction scores. Set `PROFILE=calibrated` to add the original pair’s fixed DSpark timings. Use `PROFILE=baseline` to disable the four switches. All profiles include the K6 3-bit prefill change. To undo K6, restore the previous matched binaries and kernel kit on both nodes. See [benchmark notes](PERFORMANCE.md). Always regenerate one config and copy it to both nodes. Stop a running trial before changing its configuration.
 
 Type the **two addresses of node0**, not the addresses of node1. The config generator reads your manifest and the tested vision bias hash. It sets eight slots, adaptive DSpark, 4 GiB cache, GPU prefetch, 256-token tail checkpoints and 1 MiB transfers. Use an idle pair. Stop other GPU services and pause their watchdogs using your own runbook first. Do not start two models on these GPUs.
 
@@ -140,8 +142,8 @@ read -rp 'node0 USB4 address on cable 1: ' IP1
 read -rp 'node0 USB4 address on cable 2: ' IP2
 ip route get "$IP1"; ip route get "$IP2"
 export TF_SERVE_CONF=$D/trial.conf
-# Choose one: conservative (generator default), combined, calibrated (K6–K8), k9 (K9 only), baseline (comparison).
-PROFILE=conservative  # set to k9 for K9, calibrated for K8
+# Choose one: conservative (generator default), combined, calibrated (K6–K8), k9 (K9 only), k10 (K10 only), baseline (comparison).
+PROFILE=k10  # use k9 only with the full K9 patch
 python3 "$P/make_config.py" "$C" "$IP1" "$IP2" --profile "$PROFILE" > "$TF_SERVE_CONF"
 bash -n "$TF_SERVE_CONF"
 scp "$TF_SERVE_CONF" node0:models/sf1214/trial.conf

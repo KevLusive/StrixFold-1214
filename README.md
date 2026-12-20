@@ -2,11 +2,19 @@
 
 An unofficial patch set for [Shoestring-dev/StrixFold](https://github.com/Shoestring-dev/StrixFold/tree/89dd6b715f69d6d56035bcca03f87a040d91db54). The two PCs run one model together over **two direct USB4 cables**.
 
-## K9 production · DERISKED 1214
+## K10 production · DERISKED 1214
+
+**1,698.1 tok/s effective cold prefill at 32K · 72.67 tok/s code · 45.69 tok/s prose · 117.97 tok/s aggregate at eight clients.** Production replay on two Minisforum MS-S1 Max PCs in Performance Mode. Against K9 in a separate paired test, time to first text fell **3.86% at 32K** and **7.54% at 64K**. Sustained eight-client throughput was 0.09% lower. Allow 572 MiB more pinned memory per node.
+
+Use the full K10 patch with `--profile k10` and DERISKED weights. K9 is the rollback build.
+
+[Full K10 patch](strixfold-1214-k10.patch) · [Benchmarks, replay and limitations](K10.md) · [Step-by-step setup](REPRODUCE.md) · [DERISKED 2.9 bpw weights](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw)
+
+## K9 rollback · DERISKED 1214
 
 **1,584.6 tok/s effective cold prefill at 32K · 74.395 tok/s code · 45.63 tok/s prose · 119.51 tok/s aggregate at eight clients.** Fresh K9 replay on two Minisforum MS-S1 Max PCs in Performance Mode, each with Ryzen AI MAX+ 395, Radeon 8060S, 128 GB unified memory and 2 TB PCIe Gen4 x4 NVMe. Dual USB4 TCP, DSpark and vision enabled.
 
-In a separate paired K8 comparison, time to first text fell **4.92% on the 32K cold prompt** and **23.09% on its changed follow-up**. Concurrent throughput averaged 0.33–0.63% lower; reported active memory increased by 2.20 GiB. Both machines run K9 with `--profile k9`. K8 is the rollback build.
+In a separate paired K8 comparison, time to first text fell **4.92% on the 32K cold prompt** and **23.09% on its changed follow-up**. Concurrent throughput averaged 0.33–0.63% lower; reported active memory increased by 2.20 GiB. The K9 replay used `--profile k9`.
 
 [Full K9 patch](strixfold-1214-k9.patch) · [Benchmarks, replay and limitations](K9.md) · [Step-by-step setup](REPRODUCE.md) · [DERISKED 2.9 bpw weights](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw)
 

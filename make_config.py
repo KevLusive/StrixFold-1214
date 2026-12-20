@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 PROFILES = {'baseline': (0, 0, 0, 0), 'conservative': (0, 1, 1, 1), 'combined': (1, 1, 1, 1),
-            'calibrated': (1, 1, 1, 1), 'k9': (1, 1, 1, 1)}
+            'calibrated': (1, 1, 1, 1), 'k9': (1, 1, 1, 1), 'k10': (1, 1, 1, 1)}
 # Inclusive verification + drafting cost in ms. Only widths 1–6 were refit.
 ROUND_MS = ('35.16,42.23,46.84,51.77,56.05,59.03,66.27,71.02,'
             '75.77,80.52,85.27,90.02,94.77,99.52,104.27,109.02')
@@ -40,10 +40,12 @@ def render(template, commit, manifest, bias, primary, secondary, profile='conser
                     MAX_IMAGE_TOKENS=4096, PEAK_GIB=107,
                     WRAP0=f"'/usr/bin/env {flags} LOCAL_SF_TAIL=256 TF_COLL_CHUNK_MIB=1 TF_COLL_PIPE_MIB=8'",
                     WRAP1=f"'/usr/bin/env {flags} TF_COLL_CHUNK_MIB=1 TF_COLL_PIPE_MIB=8'")
-    if profile == 'k9':
+    if profile == 'k10':
+        settings['COLL_SLOT_KIB'] = 40960
+    if profile in ('k9', 'k10'):
         settings['CHUNK_ROWS'] = 4096
         settings['WRAP0'] = settings['WRAP0'].replace('LOCAL_SF_TAIL=256', 'LOCAL_GUARD_TAIL=1 LOCAL_SF_TAIL=128')
-    if profile in ('calibrated', 'k9'):
+    if profile in ('calibrated', 'k9', 'k10'):
         settings.update(ROUND_MS=ROUND_MS, DRAFT_MS=0, FROZEN_TIMING=1, HC_INLINE=0)
     for key, value in settings.items():
         template, count = re.subn(rf'^#?{key}=.*$', f'{key}={value}', template, flags=re.M)
@@ -58,7 +60,7 @@ def main():
     ap.add_argument('primary', help='node0 first USB4 IPv4 address')
     ap.add_argument('secondary', help='node0 second USB4 IPv4 address')
     ap.add_argument('--profile', choices=tuple(PROFILES), default='conservative',
-                    help='Default: conservative. Use k9 only with the K9 patch. Combined, calibrated and k9 can change floating-point results.')
+                    help='Default: conservative. Match k9/k10 to the respective full patch. Combined, calibrated, k9 and k10 can change floating-point results.')
     args = ap.parse_args()
     root = Path.home() / 'models/sf1214/prepared'
     manifest = (root / 'inputs_manifest.json').read_bytes()
