@@ -10,10 +10,6 @@ Use the full K10 patch with `--profile k10` and DERISKED weights. K9 is the roll
 
 [Full K10 patch](strixfold-1214-k10.patch) · [Benchmarks, replay and limitations](K10.md) · [Step-by-step setup](REPRODUCE.md) · [DERISKED 2.9 bpw weights](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw)
 
-## Separate single-box benchmark
-
-[Spule with NemoChonk Nano 95B-A7B](SPULE.md) — one Strix Halo, native EXL3. Includes cold retrieval, changed-question reuse, and the effect of the reasoning budget on visible responses. This is not a DeepSeek build or a two-node comparison.
-
 ## K9 rollback · DERISKED 1214
 
 **1,584.6 tok/s effective cold prefill at 32K · 74.395 tok/s code · 45.63 tok/s prose · 119.51 tok/s aggregate at eight clients.** Fresh K9 replay on two Minisforum MS-S1 Max PCs in Performance Mode, each with Ryzen AI MAX+ 395, Radeon 8060S, 128 GB unified memory and 2 TB PCIe Gen4 x4 NVMe. Dual USB4 TCP, DSpark and vision enabled.
