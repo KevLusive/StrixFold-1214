@@ -4,11 +4,22 @@ An unofficial patch set for [Shoestring-dev/StrixFold](https://github.com/Shoest
 
 ## K10 production · DERISKED 1214
 
-**82.70 tok/s code · 46.11 tok/s prose · 121.02 tok/s total across eight clients.** The [December 23 K10 benchmark](K10.md#december-23-2026-short-benchmark) used two Minisforum MS-S1 Max PCs over dual USB4. Single-chat results are medians from 128-token replies. Different prompts and shorter replies make this a separate measurement, not a speedup over the replay below.
+**December 23, 2026** · Two Minisforum MS-S1 Max PCs in Performance Mode, each with a Ryzen AI MAX+ 395, Radeon 8060S, 128 GB unified memory and 2 TB Gen4 NVMe SSD. Dual USB4, DSpark and vision enabled.
 
-### Earlier production replay
+| K10 benchmark | Result |
+| :--- | ---: |
+| 32K cold prefill (effective) | **1,721.7 tok/s** |
+| Coding · single chat | **82.70 tok/s** |
+| Prose · single chat | **46.11 tok/s** |
+| 2 concurrent clients · total | **67.27 tok/s** |
+| 4 concurrent clients · total | **82.71 tok/s** |
+| 8 concurrent clients · total | **121.02 tok/s** |
+| 32K cold prompt · time to first text | **18.90 s** |
+| 32K cached follow-up · time to first text | **501 ms** |
 
-**1,698.1 tok/s effective cold prefill at 32K · 72.67 tok/s code · 45.69 tok/s prose · 117.97 tok/s aggregate at eight clients.** Production replay on two Minisforum MS-S1 Max PCs in Performance Mode. Against K9 in a separate paired test, time to first text fell **3.86% at 32K** and **7.54% at 64K**. Sustained eight-client throughput was 0.09% lower. Allow 572 MiB more pinned memory per node.
+Effective prefill divides 32,533 input tokens by the mean time to first text across two cold requests. Single-chat rates are medians for 128-token replies. Concurrent rates average two bursts of 96 tokens per client.
+
+[Benchmark details](K10.md#december-23-2026-short-benchmark) · [Earlier production replay and K9 comparison](K10.md#production-replay) (different workloads)
 
 Use the full K10 patch with `--profile k10` and DERISKED weights. K9 is the rollback build.
 
