@@ -4,6 +4,10 @@ An unofficial patch set for [Shoestring-dev/StrixFold](https://github.com/Shoest
 
 ## K10 production · DERISKED 1214
 
+**82.70 tok/s code · 46.11 tok/s prose · 121.02 tok/s total across eight clients.** The [December 23 K10 benchmark](K10.md#december-23-2026-short-benchmark) used two Minisforum MS-S1 Max PCs over dual USB4. Single-chat results are medians from 128-token replies. Different prompts and shorter replies make this a separate measurement, not a speedup over the replay below.
+
+### Earlier production replay
+
 **1,698.1 tok/s effective cold prefill at 32K · 72.67 tok/s code · 45.69 tok/s prose · 117.97 tok/s aggregate at eight clients.** Production replay on two Minisforum MS-S1 Max PCs in Performance Mode. Against K9 in a separate paired test, time to first text fell **3.86% at 32K** and **7.54% at 64K**. Sustained eight-client throughput was 0.09% lower. Allow 572 MiB more pinned memory per node.
 
 Use the full K10 patch with `--profile k10` and DERISKED weights. K9 is the rollback build.
